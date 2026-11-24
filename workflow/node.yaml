@@ -1,0 +1,7 @@
+# WorkflowHub application manifest. No `path` and no inputs/outputs: this is an APPLICATION.
+name: Password Manager
+key: password-manager # permanent id: never change it, re-uploads become new versions
+description: Password manager with automatic WorkflowHub sign-in; each user has a private, encrypted vault.
+entrypoint:
+  type: http
+  port: 8000 # container port of the `web` service (FastAPI serves the SPA and /api)

@@ -3,10 +3,12 @@ import {
   DEFAULT_KDF_ITERATIONS,
   deriveMasterKeys,
   generateVaultKey,
+  importVaultKey,
   newSalt,
   unwrapVaultKey,
   wrapVaultKey,
 } from './crypto';
+import { clearTokenFromUrl, platformToken } from './platformAuth';
 
 export const MIN_MASTER_PASSWORD_LENGTH = 12;
 
@@ -16,6 +18,8 @@ export interface UnlockedSession {
   account: Account;
   vaultKey: CryptoKey;
   idleTimeoutMs: number;
+  /** Signed in through WorkflowHub: no master password, so no lock, unlock or password change. */
+  platform: boolean;
 }
 
 function toSession(response: SessionResponse, vaultKey: CryptoKey): UnlockedSession {
@@ -24,6 +28,25 @@ function toSession(response: SessionResponse, vaultKey: CryptoKey): UnlockedSess
     account: response.account,
     vaultKey,
     idleTimeoutMs: response.idle_timeout_seconds * 1000,
+    platform: false,
+  };
+}
+
+export class NotInPlatformError extends Error {}
+
+/** Platform mode: sign in with the WorkflowHub token; the server supplies the vault key. */
+export async function platformSignIn(): Promise<UnlockedSession> {
+  const token = await platformToken();
+  if (!token) throw new NotInPlatformError('Open this app from WorkflowHub to sign in.');
+  const response = await authApi.platformSession(token);
+  clearTokenFromUrl();
+  return {
+    token: response.token,
+    // Platform users have no master password, so the key-derivation fields are unused.
+    account: { email: response.email, kdf_salt: '', kdf_iterations: 0, protected_vault_key: '' },
+    vaultKey: await importVaultKey(response.vault_key),
+    idleTimeoutMs: response.idle_timeout_seconds * 1000,
+    platform: true,
   };
 }
 

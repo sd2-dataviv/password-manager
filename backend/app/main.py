@@ -18,7 +18,7 @@ from .db import engine
 from .logging_config import configure_logging
 from .maintenance import maintenance_loop
 from .middleware import BodySizeLimitMiddleware, install_middleware
-from .routers import auth, vault
+from .routers import auth, platform_auth, vault
 
 settings = get_settings()
 configure_logging(settings.log_level, settings.json_logs)
@@ -65,6 +65,7 @@ app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_bytes
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[*settings.trusted_hosts, "127.0.0.1", "localhost"])
 
 app.include_router(auth.router)
+app.include_router(platform_auth.router)
 app.include_router(vault.router)
 
 

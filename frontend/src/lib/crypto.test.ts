@@ -4,6 +4,7 @@ import {
   deriveMasterKeys,
   encryptJson,
   generateVaultKey,
+  importVaultKey,
   newSalt,
   unwrapVaultKey,
   wrapVaultKey,
@@ -84,5 +85,16 @@ describe('item encryption', () => {
   it('rejects data under a different key', async () => {
     const ct = await encryptJson(await generateVaultKey(), { secret: 1 }, 'x');
     await expect(decryptJson(await generateVaultKey(), ct, 'x')).rejects.toThrow();
+  });
+});
+
+describe('importVaultKey (platform mode)', () => {
+  it('imports a server-supplied raw key that encrypts and decrypts', async () => {
+    const raw = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+    const key = await importVaultKey(raw);
+    const again = await importVaultKey(raw);
+    const envelope = await encryptJson(key, { secret: 'hunter2' }, 'pm:item:v1:x');
+    expect(await decryptJson(again, envelope, 'pm:item:v1:x')).toEqual({ secret: 'hunter2' });
+    expect(key.extractable).toBe(false);
   });
 });

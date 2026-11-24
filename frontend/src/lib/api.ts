@@ -66,7 +66,26 @@ async function request<T>(path: string, { method = 'GET', body, token }: Request
   return data as T;
 }
 
+export interface PlatformSessionResponse {
+  token: string;
+  idle_timeout_seconds: number;
+  email: string;
+  /** base64 raw AES-256 key, held by the server in platform mode. */
+  vault_key: string;
+}
+
 export const authApi = {
+  /** True when the server signs users in through WorkflowHub (no login form at all). */
+  platformMode: () =>
+    request<{ sso_enabled?: boolean }>('/api/auth/platform-config').then(
+      (r) => r?.sso_enabled === true,
+      (err) => {
+        if (err instanceof ApiError && err.status === 404) return false; // password mode
+        throw err;
+      },
+    ),
+  platformSession: (token: string) =>
+    request<PlatformSessionResponse>('/api/auth/platform-session', { method: 'POST', body: { token } }),
   prelogin: (email: string) =>
     request<{ kdf_salt: string; kdf_iterations: number }>('/api/auth/prelogin', { method: 'POST', body: { email } }),
   register: (body: {

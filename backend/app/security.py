@@ -37,6 +37,15 @@ def new_session_token() -> tuple[str, str]:
     return token, hash_token(token)
 
 
+def platform_vault_key(user_id: bytes, secret_key: str) -> str:
+    """Platform mode: the user's 256-bit vault key (base64), derived so nothing extra is stored.
+
+    Changing PM_SECRET_KEY changes every key and makes existing vault items unreadable.
+    """
+    digest = hmac.new(secret_key.encode(), b"pm:platform-vault-key:v1:" + user_id, hashlib.sha256).digest()
+    return base64.b64encode(digest).decode()
+
+
 def decoy_salt(email: str, secret_key: str) -> str:
     """Deterministic fake salt so prelogin responses don't reveal whether an email exists."""
     digest = hmac.new(secret_key.encode(), f"prelogin:{email}".encode(), hashlib.sha256).digest()

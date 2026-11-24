@@ -17,15 +17,19 @@ class User(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(254), unique=True, index=True)
 
+    # Platform-mode users only: the WorkflowHub user id ("sub"). They have no password fields.
+    platform_id: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+
+    # Password-mode users only (NULL for platform users) ---------------------------------
     # Client-side key derivation parameters (PBKDF2-SHA256). Not secret.
-    kdf_salt: Mapped[str] = mapped_column(String(64))
-    kdf_iterations: Mapped[int] = mapped_column(Integer)
+    kdf_salt: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    kdf_iterations: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Argon2id hash of the client-derived auth key. The master password never reaches the server.
-    auth_hash: Mapped[str] = mapped_column(String(255))
+    auth_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     # Random vault key, encrypted client-side with a key derived from the master password.
-    protected_vault_key: Mapped[str] = mapped_column(Text)
+    protected_vault_key: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     failed_logins: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

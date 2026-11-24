@@ -1,14 +1,15 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 INSECURE_DEFAULT_SECRET = "dev-insecure-secret-change-me"  # noqa: S105 (development default, rejected in production)
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="PM_", extra="ignore")
+    # populate_by_name: aliased fields (platform_auth_url) also accept their own name in code.
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="PM_", extra="ignore", populate_by_name=True)
 
     environment: Literal["development", "production", "test"] = "development"
 
@@ -25,11 +26,24 @@ class Settings(BaseSettings):
     # --- HTTP ---
     # Host header allowlist. "*" is only accepted outside production.
     trusted_hosts: list[str] = ["*"]
+    # Permit trusted_hosts=["*"] in production. Only for hosts whose own proxy picks the
+    # public hostname (e.g. WorkflowHub), where the upstream Host header isn't predictable.
+    allow_any_host: bool = False
     cors_origins: list[str] = []
     max_request_bytes: int = 1_000_000
     # OpenAPI docs at /api/docs; defaults to on outside production.
     enable_docs: bool | None = None
     serve_frontend: bool = True
+
+    # --- Sign-in mode ---
+    # "password": email + master password, vault keys never reach the server (zero-knowledge).
+    # "platform": WorkflowHub signs users in; the server derives each user's vault key from
+    #             secret_key, so there is no password at all but the server can read vaults.
+    auth_mode: Literal["password", "platform"] = "password"
+    # WorkflowHub's auth service (sets WFH_AUTH_SERVICE_URL when the app starts).
+    platform_auth_url: str = Field(
+        default="", validation_alias=AliasChoices("WFH_AUTH_SERVICE_URL", "PM_PLATFORM_AUTH_URL")
+    )
 
     # --- Sessions & brute-force protection ---
     session_idle_minutes: int = 15
@@ -71,7 +85,7 @@ class Settings(BaseSettings):
         problems = []
         if self.secret_key == INSECURE_DEFAULT_SECRET or len(self.secret_key) < 32:
             problems.append("PM_SECRET_KEY must be a random value of at least 32 characters")
-        if not self.trusted_hosts or "*" in self.trusted_hosts:
+        if not self.trusted_hosts or ("*" in self.trusted_hosts and not self.allow_any_host):
             problems.append('PM_TRUSTED_HOSTS must list your domain(s), e.g. ["vault.example.com"]')
         if "*" in self.cors_origins:
             problems.append("PM_CORS_ORIGINS must not contain '*'")

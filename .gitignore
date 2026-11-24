@@ -18,3 +18,7 @@ Thumbs.db
 # Secrets
 .env.production
 .ruff_cache/
+
+# WorkflowHub build output and its generated secrets
+dist/
+workflow/.env

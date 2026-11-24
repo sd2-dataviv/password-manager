@@ -80,7 +80,9 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
   }, [api, session.vaultKey, notify, reportError]);
 
   useIdleLock(
-    session.idleTimeoutMs,
+    // Platform mode has no master password to unlock with, so it never auto-locks;
+    // the heartbeat still keeps the server session alive.
+    session.platform ? Number.MAX_SAFE_INTEGER : session.idleTimeoutMs,
     () => onLock('Vault locked after inactivity.'),
     () => void api.me().catch(() => {}),
   );
@@ -198,18 +200,28 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
             <button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>
               <Icon name="plus" /> <span className="hide-sm">New login</span>
             </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setSettingsOpen(true)}
-              aria-label="Settings"
-              title="Settings"
-            >
-              <Icon name="settings" />
-            </button>
-            <button type="button" className="icon-btn" onClick={() => onLock()} aria-label="Lock vault" title="Lock">
-              <Icon name="lock" />
-            </button>
+            {!session.platform && (
+              <>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setSettingsOpen(true)}
+                  aria-label="Settings"
+                  title="Settings"
+                >
+                  <Icon name="settings" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => onLock()}
+                  aria-label="Lock vault"
+                  title="Lock"
+                >
+                  <Icon name="lock" />
+                </button>
+              </>
+            )}
           </div>
         </div>
       </header>

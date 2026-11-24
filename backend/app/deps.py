@@ -57,3 +57,16 @@ def get_current_session(
 
 
 Current = Annotated[CurrentSession, Depends(get_current_session)]
+
+
+def _require_mode(mode: str):
+    def check(settings: AppSettings) -> None:
+        # 404, not 403: in the other mode these routes simply don't exist.
+        if settings.auth_mode != mode:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Not Found")
+
+    return Depends(check)
+
+
+password_mode_only = _require_mode("password")
+platform_mode_only = _require_mode("platform")

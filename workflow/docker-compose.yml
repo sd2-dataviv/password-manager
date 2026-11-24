@@ -1,0 +1,50 @@
+# WorkflowHub stack. The platform keeps only build/image, command, entrypoint, environment,
+# env_file, ports, depends_on, healthcheck, restart and named volumes, and provides HTTPS itself,
+# so there is no Caddy, no custom network and no published database port here.
+# PM_SECRET_KEY comes from .env. The database password is written inline by build_zip.py
+# (it fills in the password placeholder below): the platform does not pass env_file to database services,
+# so the db and the app must both read it from `environment`.
+services:
+  web: # the front door: one image serving the React app and the API
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PM_ENVIRONMENT: production
+      # No login form: WorkflowHub signs users in (it sets WFH_AUTH_SERVICE_URL at start-up).
+      # The server derives each user's vault key from PM_SECRET_KEY, so never change that key
+      # after the first deploy, or saved passwords become unreadable.
+      PM_AUTH_MODE: platform
+      # The host is the database SERVICE NAME below. It is deliberately unique: a generic name
+      # like `db` resolved to another Postgres on the platform's shared network.
+      PM_DATABASE_URL: postgresql+psycopg://vault:__DB_PASSWORD__@pmvault-postgres:5432/vault
+      # The platform's proxy picks the public hostname, so the Host header isn't predictable.
+      PM_TRUSTED_HOSTS: '["*"]'
+      PM_ALLOW_ANY_HOST: "true"
+      WEB_CONCURRENCY: "2"
+    ports: ["8000"] # container port only; the platform picks the host port
+    depends_on:
+      pmvault-postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  pmvault-postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: __DB_PASSWORD__
+      POSTGRES_DB: vault
+    volumes:
+      - pmvault_pgdata:/var/lib/postgresql/data # named volume: the vault survives restarts
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pmvault_pgdata:

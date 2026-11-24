@@ -102,3 +102,8 @@ def test_production_rejects_insecure_config(overrides):
 def test_production_accepts_secure_config():
     s = Settings(environment="production", secret_key="s" * 40, trusted_hosts=["vault.example.com"])
     assert s.is_production and not s.docs_enabled and s.json_logs
+
+
+def test_production_allows_any_host_only_when_opted_in():
+    s = Settings(environment="production", secret_key="s" * 40, trusted_hosts=["*"], allow_any_host=True)
+    assert s.trusted_hosts == ["*"]

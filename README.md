@@ -172,6 +172,14 @@ All settings are environment variables with the `PM_` prefix. See [backend/app/c
 | `PM_MAX_REQUEST_BYTES` | `1000000` | Request body limit |
 | `PM_DB_POOL_SIZE` / `PM_DB_MAX_OVERFLOW` | `5` / `10` | Per-worker connection pool. Keep workers × (pool + overflow) below Postgres `max_connections`. |
 | `PM_LOG_LEVEL` / `PM_LOG_JSON` | `INFO` / auto | Logging |
+| `PM_AUTH_MODE` | `password` | `platform` replaces the login with WorkflowHub sign-in (see below) |
+| `PM_ALLOW_ANY_HOST` | `false` | Allow `PM_TRUSTED_HOSTS=["*"]` in production, for hosts whose proxy picks the hostname |
+
+## WorkflowHub deployment
+
+`python workflow/build_zip.py` writes `dist/password-manager-workflow.zip`, an application upload for WorkflowHub. It uses [workflow/node.yaml](workflow/node.yaml) and [workflow/docker-compose.yml](workflow/docker-compose.yml), and keeps its generated secrets in `workflow/.env` (gitignored; keep it, the same secrets must be reused on every upload).
+
+That deployment runs with `PM_AUTH_MODE=platform`: there is no login form, no master password and no lock screen. WorkflowHub's gate signs users in and the backend checks their platform token with the auth service at `WFH_AUTH_SERVICE_URL`. **This mode is not zero-knowledge:** each user's vault key is derived on the server from `PM_SECRET_KEY`, so the server (and anyone who obtains the database plus that key) can decrypt vaults. Changing `PM_SECRET_KEY` makes every saved item unreadable.
 
 ## Roadmap
 

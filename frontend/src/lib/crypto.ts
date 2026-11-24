@@ -69,6 +69,11 @@ function unpack(envelope: string): { iv: Bytes; ciphertext: Bytes } {
   return { iv: b64decode(parts[1]), ciphertext: b64decode(parts[2]) };
 }
 
+/** Platform mode: the server hands over the raw vault key. Imported non-extractable. */
+export function importVaultKey(rawB64: string): Promise<CryptoKey> {
+  return subtle.importKey('raw', b64decode(rawB64), AES, false, ['encrypt', 'decrypt']);
+}
+
 export async function wrapVaultKey(vaultKey: CryptoKey, kek: CryptoKey): Promise<string> {
   const iv = randomBytes(12);
   const wrapped = await subtle.wrapKey('raw', vaultKey, kek, { name: 'AES-GCM', iv, additionalData: VAULT_KEY_AAD });
