@@ -1,0 +1,68 @@
+# Production stack: PostgreSQL + app + Caddy (automatic HTTPS).
+#   cp .env.production.example .env.production   # fill in values
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+name: password-manager-prod
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}
+      POSTGRES_DB: vault
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+
+  app:
+    build: .
+    image: password-manager:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PM_ENVIRONMENT: production
+      PM_DATABASE_URL: postgresql+psycopg://vault:${POSTGRES_PASSWORD}@db:5432/vault
+      PM_SECRET_KEY: ${PM_SECRET_KEY:?Set PM_SECRET_KEY in .env.production}
+      PM_TRUSTED_HOSTS: '["${DOMAIN:?Set DOMAIN in .env.production}"]'
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    # Hardening: immutable filesystem, no privilege escalation, no Linux capabilities.
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    networks: [backend, web]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [web]
+
+networks:
+  web: {}
+  # No route to the internet or the host: only the app can reach the database.
+  backend:
+    internal: true
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

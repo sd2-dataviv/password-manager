@@ -1,0 +1,14 @@
+# Caddy obtains and renews TLS certificates automatically for {$DOMAIN}.
+# With DOMAIN=localhost it uses a locally-trusted internal CA instead (for testing).
+{$DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy app:8000 {
+		health_uri /api/health
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
