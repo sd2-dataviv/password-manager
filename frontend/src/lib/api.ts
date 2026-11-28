@@ -56,6 +56,8 @@ export interface HostInfo {
   trust_signature: string | null;
   trusted_at: string | null;
   applied_generation: number;
+  /** Latest generation published to the machine; ahead of applied_generation while it catches up. */
+  desired_generation: number;
   enrolled_at: string;
   last_seen_at: string;
   last_seen_ip: string | null;
@@ -75,10 +77,40 @@ export interface InventoryUser {
   account_expires: string | null;
   password_max_days: number | null;
   ssh_key_count: number | null;
+  /** Created by the app (and so changeable by it). */
+  managed: boolean;
+}
+
+export interface UserResult {
+  name: string;
+  status: 'applied' | 'failed';
+  error?: string | null;
+}
+
+/** How the machine got on with one generation. `error` means it refused the whole document. */
+export interface ApplyResults {
+  generation: number;
+  error?: string | null;
+  users: UserResult[];
+}
+
+export interface HostReport {
+  received_at: string;
+  applied_generation: number;
+  inventory: { users: InventoryUser[] };
+  results: ApplyResults | null;
+}
+
+export interface HostStateRecord {
+  generation: number;
+  /** The exact JSON text that was signed. */
+  document: string;
+  signature: string;
+  created_at: string;
 }
 
 export interface HostDetail extends HostInfo {
-  report: { received_at: string; applied_generation: number; inventory: { users: InventoryUser[] } } | null;
+  report: HostReport | null;
 }
 
 export interface AuditEvent {
@@ -204,6 +236,9 @@ export function createVaultApi(token: string, onUnauthorized: () => void) {
     getHost: (id: string) => call<HostDetail>(`/api/hosts/${id}`),
     trustHost: (id: string, signature: string) =>
       call<HostInfo>(`/api/hosts/${id}/trust`, { method: 'POST', body: { signature } }),
+    getHostState: (id: string) => call<HostStateRecord>(`/api/hosts/${id}/state`),
+    putHostState: (id: string, body: { generation: number; document: string; signature: string }) =>
+      call<HostStateRecord>(`/api/hosts/${id}/state`, { method: 'PUT', body }),
     removeHost: (id: string) => call<void>(`/api/hosts/${id}`, { method: 'DELETE' }),
     listAudit: (params: { hostId?: string; before?: number; limit?: number } = {}) => {
       const q = new URLSearchParams();

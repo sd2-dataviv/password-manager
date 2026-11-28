@@ -2,9 +2,9 @@
 
 import uuid
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 # base64 DER SubjectPublicKeyInfo of a P-256 key is 91 bytes (124 base64 chars); allow some slack.
 PublicKey = Annotated[str, StringConstraints(min_length=40, max_length=200, pattern=r"^[A-Za-z0-9+/]+={0,2}$")]
@@ -79,6 +79,8 @@ class InventoryUser(BaseModel):
     password_max_days: Annotated[int, Field(ge=0, le=99_999)] | None = None
     # None when ~/.ssh/authorized_keys is missing or unsafe to read.
     ssh_key_count: Annotated[int, Field(ge=0, le=10_000)] | None = None
+    # True for users this agent created (and so may change).
+    managed: bool = False
 
 
 class Inventory(BaseModel):
@@ -101,14 +103,31 @@ class HostOut(BaseModel):
     enrolled_at: datetime
     last_seen_at: datetime
     last_seen_ip: str | None
+    desired_generation: int
     online: bool
     user_count: int | None
+
+
+class UserResult(BaseModel):
+    name: LinuxName
+    status: Literal["applied", "failed"]
+    error: Annotated[str, StringConstraints(max_length=500)] | None = None
+
+
+class ApplyResults(BaseModel):
+    """How applying one desired-state generation went, per user."""
+
+    generation: Annotated[int, Field(ge=1)]
+    # A whole-document problem (bad signature, wrong machine...); then `users` is empty.
+    error: Annotated[str, StringConstraints(max_length=500)] | None = None
+    users: Annotated[list[UserResult], Field(max_length=2_000)] = []
 
 
 class HostReportOut(BaseModel):
     received_at: datetime
     applied_generation: int
     inventory: Inventory
+    results: ApplyResults | None = None
 
 
 class HostDetail(HostOut):
@@ -162,3 +181,90 @@ class AgentReport(BaseModel):
     os_version: ShortText
     applied_generation: Annotated[int, Field(ge=0)]
     inventory: Inventory
+    results: ApplyResults | None = None
+
+
+# --- Desired-state documents (signed in the browser) ---------------------------------------
+
+# Ubuntu's useradd default NAME_REGEX, without the trailing "$" Samba machine accounts use.
+Username = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
+# Full name only: no ":" (field separator), "," (GECOS sub-fields) or control characters.
+Gecos = Annotated[str, StringConstraints(max_length=128, pattern=r"^[^:,\x00-\x1f\x7f]*$")]
+Shell = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9._/-]{1,254}$")]
+# v1.<ephemeral ECDH public key>.<iv>.<AES-GCM ciphertext>, all base64.
+SealedHash = Annotated[
+    str,
+    StringConstraints(
+        max_length=1_000, pattern=r"^v1\.[A-Za-z0-9+/]+={0,2}\.[A-Za-z0-9+/]+={0,2}\.[A-Za-z0-9+/]+={0,2}$"
+    ),
+]
+
+RESERVED_USERNAMES = frozenset(
+    "root daemon bin sys sync games man lp mail news uucp proxy www-data backup list irc gnats nobody "
+    "systemd-network systemd-resolve systemd-timesync messagebus syslog sshd _apt polkitd".split()
+)
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class DocPassword(_Strict):
+    # Changes only when a new password is set, so agents re-apply a password only when needed.
+    id: uuid.UUID
+    sealed_hash: SealedHash
+    force_change: bool
+
+
+class DocUser(_Strict):
+    name: Username
+    gecos: Gecos
+    shell: Shell
+    create_home: bool
+    locked: bool
+    password: DocPassword | None
+
+
+class DocDeleted(_Strict):
+    """A deleted user, kept until the machine has applied the deletion."""
+
+    name: Username
+    remove_home: bool
+    kill_sessions: bool
+    # Generation in which the user was deleted.
+    since: Annotated[int, Field(ge=1)]
+
+
+class DesiredState(_Strict):
+    v: Literal[1]
+    host_id: uuid.UUID
+    generation: Annotated[int, Field(ge=1)]
+    issued_at: datetime
+    users: Annotated[list[DocUser], Field(max_length=1_000)]
+    deleted: Annotated[list[DocDeleted], Field(max_length=1_000)]
+
+    @model_validator(mode="after")
+    def _check_names(self) -> "DesiredState":
+        names = [u.name for u in self.users] + [d.name for d in self.deleted]
+        if len(names) != len(set(names)):
+            raise ValueError("each username may appear only once")
+        reserved = sorted(set(names) & RESERVED_USERNAMES)
+        if reserved:
+            raise ValueError(f"reserved usernames: {', '.join(reserved)}")
+        return self
+
+
+class StateUpload(BaseModel):
+    generation: Annotated[int, Field(ge=1)]
+    # The exact JSON text that was signed.
+    document: Annotated[str, StringConstraints(max_length=500_000)]
+    signature: Signature
+
+
+class StateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    generation: int
+    document: str
+    signature: str
+    created_at: datetime

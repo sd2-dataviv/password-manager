@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import logging
 import os
 import signal
@@ -100,6 +101,17 @@ def cmd_run(args, config, store: Store) -> int:
     identity = store.load_identity()
     if identity is None:
         return _fail("not enrolled; run `pm-agent enroll` first", EX_CONFIG)
+    # Only one agent may apply changes: two would race on the same users and report over each
+    # other (e.g. an old process left running after an upgrade). The lock is released on exit.
+    lock = open(os.path.join(store.directory, "run.lock"), "w")  # held until the process exits
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return _fail(
+            "another pm-agent is already running (see `pgrep -af pm-agent`; stop it or "
+            "`sudo systemctl restart pm-agent`)",
+            EX_CONFIG,
+        )
     agent = Agent(config, store, identity)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -119,6 +131,7 @@ def cmd_status(args, config, store: Store) -> int:
     if identity is None:
         print("Not enrolled.")
         return 1
+    state = store.load_state()
     print(
         f"Name:                  {identity.name}\n"
         f"Machine id:            {identity.host_id}\n"
@@ -126,8 +139,14 @@ def cmd_status(args, config, store: Store) -> int:
         f"Enrolled:              {identity.enrolled_at}\n"
         f"Agent key fingerprint: {keys.fingerprint(keys.public_key_b64(store.load_key()))}\n"
         f"Admin key fingerprint: {identity.admin_key_fingerprint}\n"
-        f"Applied generation:    {store.load_state().get('applied_generation', 0)}"
+        f"Applied generation:    {state.get('applied_generation', 0)}\n"
+        f"Managed users:        {', '.join(sorted(state.get('managed', {}))) or '(none)'}"
     )
+    if (state.get("results") or {}).get("error"):
+        print(f"Last document rejected: {state['results']['error']}")
+    for r in (state.get("results") or {}).get("users", []):
+        if r["status"] == "failed":
+            print(f"Failed: {r['name']}: {r['error']}")
     return 0
 
 

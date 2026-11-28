@@ -21,6 +21,23 @@ export function describeEvent(e: AuditEvent): string {
       return `${machine} confirmed`;
     case 'host.removed':
       return `${machine} removed`;
+    case 'user.created':
+      return `User ${e.target} created on ${machine}${e.details.locked ? ' (locked)' : ''}`;
+    case 'user.updated': {
+      const changes = Array.isArray(e.details.changes) ? e.details.changes.map(str).filter(Boolean) : [];
+      return `User ${e.target} on ${machine}: ${changes.join(', ') || 'updated'}`;
+    }
+    case 'user.deleted':
+      return `User ${e.target} deleted from ${machine}${e.details.remove_home ? ' with their home directory' : ''}`;
+    case 'changes.applied': {
+      if (e.details.error) return `${machine} refused changes: ${str(e.details.error)}`;
+      const failed = Object.keys((e.details.failed as Record<string, unknown> | null) ?? {});
+      const applied = Array.isArray(e.details.applied) ? e.details.applied.map(str) : [];
+      const parts = [];
+      if (applied.length) parts.push(`applied changes to ${applied.join(', ')}`);
+      if (failed.length) parts.push(`failed for ${failed.join(', ')}`);
+      return `${machine} ${parts.join('; ') || 'is up to date'}`;
+    }
     default:
       return e.target ? `${e.action} (${e.target})` : e.action;
   }

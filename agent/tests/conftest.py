@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pm_agent import keys  # noqa: E402
+from pm_agent.document import state_message  # noqa: E402
 
 if sys.platform != "linux":  # pragma: no cover
     pytest.exit("pm-agent tests run on Linux (see agent/tests/Dockerfile)", returncode=0)
@@ -74,6 +75,44 @@ def server():
     fake.url = f"http://127.0.0.1:{httpd.server_port}"
     yield fake
     httpd.shutdown()
+
+
+def sign(admin_key, text: str) -> str:
+    """Sign like the browser: raw r||s."""
+    import base64
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    r, s = decode_dss_signature(admin_key.sign(state_message(text), ec.ECDSA(hashes.SHA256())))
+    return base64.b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).decode()
+
+
+def make_doc(host_id: str, generation: int, users=(), deleted=()) -> str:
+    return json.dumps(
+        {
+            "v": 1,
+            "host_id": host_id,
+            "generation": generation,
+            "issued_at": "2026-11-28T12:00:00Z",
+            "users": list(users),
+            "deleted": list(deleted),
+        },
+        separators=(",", ":"),
+    )
+
+
+def doc_user(name: str, **overrides) -> dict:
+    return {
+        "name": name,
+        "gecos": f"{name.title()} Test",
+        "shell": "/bin/bash",
+        "create_home": True,
+        "locked": False,
+        "password": None,
+        **overrides,
+    }
 
 
 @pytest.fixture

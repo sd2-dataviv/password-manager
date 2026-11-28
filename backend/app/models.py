@@ -118,7 +118,9 @@ class Host(Base):
     # Set when the admin confirms the agent key fingerprint; signed with the admin key.
     trust_signature: Mapped[str | None] = mapped_column(Text, nullable=True)
     trusted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Latest generation the agent reported as processed, and the latest one the admin published.
     applied_generation: Mapped[int] = mapped_column(Integer, default=0)
+    desired_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     enrolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_seen_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
@@ -149,6 +151,24 @@ class HostReport(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     applied_generation: Mapped[int] = mapped_column(Integer, default=0)
     inventory: Mapped[dict] = mapped_column(JSONB)
+    # Per-user outcome of applying `results["generation"]`; None until a document was applied.
+    results: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class HostState(Base):
+    """Every desired-state document the admin published for a machine (history for audit).
+
+    `document` holds the exact bytes the admin's browser signed; agents verify the signature over
+    them before parsing. The server can read it (except sealed password hashes) but cannot sign.
+    """
+
+    __tablename__ = "host_states"
+
+    host_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("hosts.id", ondelete="CASCADE"), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    document: Mapped[str] = mapped_column(Text)
+    signature: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class AuditEvent(Base):

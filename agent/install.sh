@@ -16,9 +16,10 @@ esac
 
 src=$(cd "$(dirname "$0")" && pwd)
 
-if ! python3 -c 'import cryptography' 2>/dev/null; then
+# passwd: useradd/usermod/chpasswd/chage; procps: pkill (ending a deleted user's sessions).
+if ! python3 -c 'import cryptography' 2>/dev/null || ! command -v pkill >/dev/null || ! command -v chpasswd >/dev/null; then
     apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 python3-cryptography
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends         python3 python3-cryptography passwd procps
 fi
 
 install -d -m 0755 /usr/lib/pm-agent/pm_agent

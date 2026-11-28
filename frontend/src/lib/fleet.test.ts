@@ -53,6 +53,7 @@ function host(overrides: Partial<HostInfo> = {}): HostInfo {
     trust_signature: null,
     trusted_at: null,
     applied_generation: 0,
+    desired_generation: 0,
     enrolled_at: '2026-11-28T00:00:00Z',
     last_seen_at: '2026-11-28T00:00:00Z',
     last_seen_ip: null,

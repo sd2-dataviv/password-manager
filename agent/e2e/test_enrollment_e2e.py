@@ -1,197 +1,28 @@
 """End-to-end, milestone 1: the real server and the real agent inside an Ubuntu container.
 
 Covers FR-1 (enroll + fingerprint confirmation), FR-2/FR-15 (real-state report), FR-3 (removal)
-and FR-18 (audit log). Plays the browser's part with the same crypto the frontend uses.
-
-Needs Docker and the development Postgres (docker compose up -d). Run from the backend venv:
-
-    PM_E2E=1 PM_E2E_UBUNTU=24.04 python -m pytest ../agent/e2e -v
-
-It creates and wipes its own database (vault_e2e); no other database is touched.
+and FR-18 (audit log). See conftest.py for how to run it.
 """
 
-import base64
-import os
 import re
-import subprocess
-import sys
-import time
-import uuid
-from pathlib import Path
 
-import httpx
-import pytest
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
-
-pytestmark = pytest.mark.skipif(os.environ.get("PM_E2E") != "1", reason="set PM_E2E=1 to run end-to-end tests")
-
-ROOT = Path(__file__).resolve().parents[2]
-BACKEND = ROOT / "backend"
-AGENT = ROOT / "agent"
-DB_URL = os.environ.get("PM_E2E_DATABASE_URL", "postgresql+psycopg://vault:vault@127.0.0.1:5433/vault_e2e")
-UBUNTU = os.environ.get("PM_E2E_UBUNTU", "24.04")
-PORT = int(os.environ.get("PM_E2E_PORT", "8765"))
-# Docker Desktop forwards host.docker.internal to the host's loopback; on Linux containers come
-# in over the docker bridge, so the server has to listen beyond loopback there.
-BIND = os.environ.get("PM_E2E_BIND", "0.0.0.0" if sys.platform == "linux" else "127.0.0.1")  # noqa: S104
-# How a container reaches the server on this machine (host-gateway works on Linux and Docker Desktop).
-SERVER_FROM_CONTAINER = f"http://host.docker.internal:{PORT}"
+from conftest import SERVER_FROM_CONTAINER, UBUNTU, fingerprint, sign_raw
 
 
-def b64(data: bytes) -> str:
-    return base64.b64encode(data).decode()
-
-
-def spki(key) -> str:
-    return b64(
-        key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+def test_m1_enroll_confirm_report_remove(browser, machine):
+    # Local users the agent should report: an admin with sudo and a key, and a locked user.
+    machine(
+        "useradd -m -s /bin/bash -c 'Alice Doe' -G sudo alice && echo 'alice:Correct-horse-42' | chpasswd"
+        " && useradd -m -s /bin/sh bob && echo 'bob:Battery-staple-42' | chpasswd && usermod -L bob"
+        " && chage -E 2030-01-31 bob"
+        " && install -d -o alice -g alice -m 700 /home/alice/.ssh"
+        " && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@laptop'"
+        "    > /home/alice/.ssh/authorized_keys && chown alice:alice /home/alice/.ssh/authorized_keys"
     )
-
-
-def fingerprint(spki_b64: str) -> str:
-    import hashlib
-
-    return "SHA256:" + b64(hashlib.sha256(base64.b64decode(spki_b64)).digest()).rstrip("=")
-
-
-def sign_raw(key, message: bytes) -> str:
-    r, s = decode_dss_signature(key.sign(message, ec.ECDSA(hashes.SHA256())))
-    return b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
-
-
-def run(*cmd: str, check: bool = True, **kwargs) -> subprocess.CompletedProcess:
-    result = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
-    if check and result.returncode != 0:
-        raise AssertionError(f"{' '.join(cmd)} failed ({result.returncode}):\n{result.stdout}\n{result.stderr}")
-    return result
-
-
-@pytest.fixture(scope="module")
-def server():
-    url = make_url(DB_URL)
-    assert url.database and url.database.endswith("_e2e"), "refusing to wipe a database not named *_e2e"
-    admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
-    with admin.connect() as conn:
-        if not conn.scalar(text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": url.database}):
-            conn.execute(text(f'CREATE DATABASE "{url.database}"'))
-    admin.dispose()
-    engine = create_engine(url)
-    with engine.begin() as conn:
-        conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
-    engine.dispose()
-
-    env = {
-        **os.environ,
-        "PM_DATABASE_URL": DB_URL,
-        "PM_SECRET_KEY": "e2e-secret-key-e2e-secret-key-e2e",
-        "PM_ENVIRONMENT": "test",
-        "PM_SERVE_FRONTEND": "false",
-    }
-    run(sys.executable, "-m", "alembic", "upgrade", "head", cwd=BACKEND, env=env)
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", BIND, "--port", str(PORT)],
-        cwd=BACKEND,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    base = f"http://127.0.0.1:{PORT}"
-    for _ in range(100):
-        try:
-            if httpx.get(f"{base}/api/ready").status_code == 200:
-                break
-        except httpx.HTTPError:
-            pass
-        time.sleep(0.2)
-    else:
-        proc.kill()
-        raise AssertionError("server did not start")
-    yield base
-    proc.terminate()
-    proc.wait(10)
-
-
-@pytest.fixture(scope="module")
-def machine():
-    tag = f"pm-agent-test:{UBUNTU}"
-    run(
-        "docker",
-        "build",
-        "-q",
-        "-f",
-        str(AGENT / "tests" / "Dockerfile"),
-        "--build-arg",
-        f"UBUNTU={UBUNTU}",
-        "-t",
-        tag,
-        str(AGENT),
-    )
-    name = f"pm-e2e-{uuid.uuid4().hex[:8]}"
-    run(
-        "docker",
-        "run",
-        "-d",
-        "--name",
-        name,
-        "--hostname",
-        "web-01",
-        "--add-host",
-        "host.docker.internal:host-gateway",
-        tag,
-        "sleep",
-        "infinity",
-    )
-
-    def sh(script: str, check: bool = True) -> subprocess.CompletedProcess:
-        return run("docker", "exec", name, "sh", "-c", script, check=check)
-
-    try:
-        sh("cd /src && ./install.sh")
-        sh("printf '[agent]\\npoll_seconds = 10\\nallow_insecure_http = true\\n' > /etc/pm-agent/agent.conf")
-        # Local users the agent should report: an admin with sudo and a key, and a locked user.
-        sh(
-            "useradd -m -s /bin/bash -c 'Alice Doe' -G sudo alice && echo 'alice:Correct-horse-42' | chpasswd"
-            " && useradd -m -s /bin/sh bob && echo 'bob:Battery-staple-42' | chpasswd && usermod -L bob"
-            " && chage -E 2030-01-31 bob"
-            " && install -d -o alice -g alice -m 700 /home/alice/.ssh"
-            " && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@laptop'"
-            "    > /home/alice/.ssh/authorized_keys && chown alice:alice /home/alice/.ssh/authorized_keys"
-        )
-        yield sh
-    finally:
-        run("docker", "rm", "-f", name, check=False)
-
-
-def test_m1_enroll_confirm_report_remove(server, machine):
-    api = httpx.Client(base_url=server, timeout=30)
 
     # --- The admin, in the browser ---------------------------------------------------------
-    reg = api.post(
-        "/api/auth/register",
-        json={
-            "email": "admin@example.com",
-            "kdf_salt": b64(os.urandom(16)),
-            "kdf_iterations": 600_000,
-            "auth_key": b64(os.urandom(32)),
-            "protected_vault_key": f"v1.{b64(os.urandom(12))}.{b64(os.urandom(48))}",
-        },
-    )
-    assert reg.status_code == 201, reg.text
-    api.headers["Authorization"] = f"Bearer {reg.json()['token']}"
-    signing_key = ec.generate_private_key(ec.SECP256R1())
-    admin_fp = fingerprint(spki(signing_key))
-    resp = api.put(
-        "/api/signing-key",
-        json={
-            "public_key": spki(signing_key),
-            "protected_private_key": f"v1.{b64(os.urandom(12))}.{b64(os.urandom(64))}",
-        },
-    )
-    assert resp.status_code == 201, resp.text
+    browser.register()
+    api, signing_key, admin_fp = browser.api, browser.signing_key, browser.fingerprint
     token = api.post("/api/hosts/enrollment-tokens", json={"name": "web-01"}).json()
 
     # --- On the machine --------------------------------------------------------------------

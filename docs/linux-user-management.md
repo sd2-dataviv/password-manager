@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **Status** | Approved 2026-11-28. Milestone 1 in progress. |
+| **Status** | Approved 2026-11-28. Milestones 1 and 2 built; milestone 2 awaiting sign-off. |
 | **Feature** | Manage local users on Ubuntu machines from the password manager |
 | **Scope decided** | Agent on each machine · Ubuntu 22.04 / 24.04 LTS · one admin · users, passwords, `sudo`, groups, SSH keys, expiry |
 | **Decisions** | [Section 9](#9-decisions) |
@@ -142,6 +142,8 @@ The document is stored and transmitted as the exact signed bytes; the agent veri
 - `password.id` changes only when the admin sets a new password, so the agent re-applies a password only when it actually changed.
 - `sealed_hash` is the password's SHA-512-crypt hash, encrypted to this machine's agent key. Only that agent can open it.
 - Deletions: a user removed from `users` is deleted by the agent, using the options recorded with that change.
+
+As built in milestone 2, `v: 1` carries only what M2 manages: `name`, `gecos`, `shell`, `create_home`, `locked` and `password` (`id`, `sealed_hash`, `force_change`) per user, plus `deleted`: `[{name, remove_home, kill_sessions, since}]`, the options for each pending deletion, kept until the machine has applied it. Agents reject unknown fields, so the fields above that later milestones add (`groups`, `sudo`, `ssh_keys`, expiry, `adopted`) come with an agent update.
 
 ### 3.2 Flows
 
@@ -324,8 +326,8 @@ Each milestone ends with passing CI, a demo on a real Ubuntu VM, and your sign-o
 
 | Milestone | Scope | Requirements |
 | --- | --- | --- |
-| **M1: Machines & visibility** ✅ built, awaiting sign-off | Data model and migrations, audit log, admin signing key setup, enrollment with fingerprint confirmation, agent skeleton (polling, real-state reports), Machines and Activity pages (read-only) | FR-1–3, FR-18, NFR-4–5 |
-| **M2: Users & passwords** | Signed documents end to end; create, lock, unlock and delete users; shell; passwords (generate, save to vault, SHA-512-crypt, sealing); force change; rotation | FR-4–6, FR-12–13, FR-17 |
+| **M1: Machines & visibility** ✅ done | Data model and migrations, audit log, admin signing key setup, enrollment with fingerprint confirmation, agent skeleton (polling, real-state reports), Machines and Activity pages (read-only) | FR-1–3, FR-18, NFR-4–5 |
+| **M2: Users & passwords** ✅ built, awaiting sign-off | Signed documents end to end; create, lock, unlock and delete users; shell; passwords (generate, save to vault, SHA-512-crypt, sealing); force change; rotation | FR-4–6, FR-12–13, FR-17 |
 | **M3: Access** | `sudo`, groups and managed groups, SSH keys, expiry and aging, local safety settings | FR-7–11, FR-20 |
 | **M4: Drift, adoption, release** | Drift detection and resolution, adopting existing users, bulk apply, `.deb` packaging in CI, operator docs | FR-14–16, FR-19 |
 
@@ -347,6 +349,18 @@ What was built, and where it differs in detail from the design above:
 | Browser | `frontend/src/lib/fleet.ts`, `components/Machines.tsx`, `MachineDialog.tsx`, `AddMachineDialog.tsx`, `Activity.tsx` | The admin types or pastes the fingerprint the machine printed, rather than just looking at it. Every machine's trust signature is re-checked in the browser on each load, and a machine whose key changed is shown as **Key changed**. |
 | Enrollment | | The agent sends the admin fingerprint from its command. An honest server rejects a mismatch before using up the token, so a mistyped command leaves nothing behind. |
 | Tests | `backend/tests/test_hosts.py`, `agent/tests/`, `agent/e2e/`, `frontend/src/lib/fleet.test.ts` | Agent unit tests run inside `ubuntu:22.04` and `ubuntu:24.04` with Ubuntu's own Python packages. The end-to-end test runs the real server and the real agent (installed with `install.sh`) in both releases. Cross-language test vectors check that browser, server and agent agree on fingerprints and signature format. |
+
+### 8.2 Milestone 2 implementation notes
+
+| Area | Where | Notes |
+| --- | --- | --- |
+| Documents | `backend/app/desired_state.py`, `agent/pm_agent/document.py`, `frontend/src/lib/hostState.ts` | The browser signs `pm:state:v1
+` + the exact JSON text. The server verifies the signature and structure, requires the generation to be exactly the previous one + 1, and audits what changed (never hashes). The agent verifies again, refuses other machines' documents and any generation not newer than the one applied (replays), and skips the document it already has. A refused document is reported once. Migration `20261128_4e6c74e7b29d` adds `host_states`, `hosts.desired_generation` and `host_reports.results`. Authorship is recorded in the audit log rather than in `host_states`. |
+| Passwords | `frontend/src/lib/sha512crypt.ts`, `seal.ts` | SHA-512-crypt with 50,000 rounds (10x the Linux default), computed in the browser with a synchronous SHA-512, tested against glibc's output. The hash is sealed with ECDH P-256 + HKDF-SHA256 + AES-256-GCM to the machine's agent key, bound to machine, username and password id. The browser seals only to a key whose trust signature it has verified. Generated passwords are always saved to the vault as `user@machine`; typed ones by choice. The vault entry is saved first and undone if publishing fails. |
+| Applying | `agent/pm_agent/users.py`, `runner.py`, `seal.py` | Only users the agent created are changed or deleted, matched by name and UID. Only settings that changed since the last applied document are applied, so a hand-made change to one setting is not overwritten by an edit to another (drift handling is M4). Commands run without a shell, with a fixed environment, and the hash goes to `chpasswd --encrypted` on stdin. Lock = `usermod --lock` + `chage --expiredate 0`. Before deleting, the agent checks `/proc` itself, because `userdel`'s logged-in check silently passes where it can't inspect processes. Each step is saved as it succeeds, and failures are retried from the saved document every report interval. |
+| Agent sandbox | `agent/packaging/pm-agent.service` | Read-write: `/etc`, `/home`, mail spools, `/var/log` and lastlog. Capabilities: exactly what `useradd`, `usermod`, `chpasswd`, `userdel` and `pkill` need. |
+| Browser | `components/MachinePage.tsx`, `UserDialog.tsx` | A machine opens as a page: managed users with *Active / Locked* and *Pending / Failed / Not on machine*, actions (edit, new password, lock/unlock, delete with keep-home and end-sessions options), the other users read-only, and recent activity. If someone else published first (409), the page reloads and asks to retry. |
+| Tests | `backend/tests/test_host_state.py`, `agent/tests/test_users.py`, `test_document_seal.py`, `test_service_documents.py`, `frontend/src/lib/*.test.ts`, `agent/e2e/test_users_e2e.py` | Agent tests run the real `useradd`, `usermod`, `chpasswd`, `chage` and `userdel` as root in Ubuntu 22.04 and 24.04. Vectors in both directions check that browser and agent seal identically and that glibc accepts the browser's hashes. The end-to-end test logs in over real SSH: the password works, a forced change is demanded, locking blocks both password and key logins, rotation replaces the password, and deleting a logged-in user ends their session and keeps the home directory. |
 
 ## 9. Decisions
 

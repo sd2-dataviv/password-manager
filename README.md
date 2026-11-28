@@ -14,7 +14,7 @@ It uses **zero-knowledge** encryption. Every credential is encrypted in the brow
 - Auto-lock after 15 minutes of inactivity. Reloading the page also locks the vault, because keys exist only in memory.
 - Change master password. This re-wraps the vault key and signs out other devices.
 - Dark mode, keyboard shortcut (`/` to search), responsive layout
-- **Ubuntu machine management** (in progress): enroll Ubuntu 22.04/24.04 machines and see their local users. Creating users and managing passwords, `sudo`, groups, SSH keys and expiry follow in later milestones. See [Managing Ubuntu machines](#managing-ubuntu-machines).
+- **Ubuntu machine management** (in progress): enroll Ubuntu 22.04/24.04 machines; create, lock, unlock and delete their local users; and set, rotate and store their passwords. `sudo`, groups, SSH keys and expiry follow in later milestones. See [Managing Ubuntu machines](#managing-ubuntu-machines).
 
 ## Security design
 
@@ -171,7 +171,9 @@ Available in email + master password mode only. In WorkflowHub mode the server h
 
 A small agent runs on each machine. It connects **out** to the app over HTTPS, so no ports are opened on the machine. Changes are signed in your browser with a key kept in your encrypted vault, and the agent only accepts changes signed with that key, so even a compromised server cannot change your machines.
 
-**Milestone 1 (current):** enroll machines, confirm their keys, and see their local users and an audit log. Users can't be changed yet.
+**What works now (milestones 1 and 2):** enroll machines and confirm their keys; see their local users; create users with a full name, shell and optional home directory; set passwords (generated and saved in your vault as `user@machine`, or typed, at least 12 characters), optionally forcing a change at next login; rotate passwords; lock users (blocks passwords and SSH keys) and unlock them; delete users (keeping their home directory unless you choose otherwise); and review everything in the audit log. Only users created from the app are changed; existing users are shown read-only.
+
+Passwords are hashed (SHA-512-crypt) in your browser and the hash is encrypted so that only the target machine can read it.
 
 1. In the app, open **Machines**, choose **Create signing key** (needed once), then **Add machine**.
 2. On the Ubuntu machine, copy this repository's `agent/` folder and run `sudo ./install.sh`.

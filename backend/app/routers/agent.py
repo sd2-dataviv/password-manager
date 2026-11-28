@@ -14,7 +14,7 @@ from .. import audit
 from ..deps import AppSettings, DbSession, password_mode_only
 from ..fleet_crypto import InvalidKey, fingerprint, load_p256_public_key
 from ..fleet_schemas import AgentEnrollRequest, AgentEnrollResponse, AgentReport
-from ..models import AdminSigningKey, EnrollmentToken, Host, HostReport, utcnow
+from ..models import AdminSigningKey, EnrollmentToken, Host, HostReport, HostState, utcnow
 from ..ratelimit import hit, rate_limit
 from ..security import hash_token, new_session_token
 
@@ -139,20 +139,56 @@ def enroll(body: AgentEnrollRequest, db: DbSession, settings: AppSettings, reque
     )
 
 
-@router.get("/state", status_code=status.HTTP_204_NO_CONTENT)
-def get_state(host: CurrentHost) -> Response:
-    """The machine's signed desired-state document. Milestone 1 has none yet, so always 204."""
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+@router.get("/state", response_model=None)
+def get_state(host: CurrentHost, db: DbSession, request: Request) -> Response | dict:
+    """The machine's latest signed desired-state document.
+
+    204 when there is none (or the machine isn't confirmed yet); 304 when the agent already has
+    this generation (it sends it as If-None-Match).
+    """
+    if host.trusted_at is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    state = db.scalar(
+        select(HostState).where(HostState.host_id == host.id).order_by(HostState.generation.desc()).limit(1)
+    )
+    if state is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    etag = f'"{state.generation}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+    return {"generation": state.generation, "document": state.document, "signature": state.signature}
+
+
+def _audit_results(db: DbSession, host: Host, results: dict, request: Request) -> None:
+    failed = {u["name"]: u.get("error") for u in results["users"] if u["status"] == "failed"}
+    applied = sorted(u["name"] for u in results["users"] if u["status"] == "applied")
+    audit.record(
+        db,
+        user_id=host.user_id,
+        actor="agent",
+        action="changes.applied",
+        host=host,
+        outcome="failure" if failed or results.get("error") else "success",
+        details={
+            "generation": results["generation"],
+            "error": results.get("error"),
+            "applied": applied,
+            "failed": failed,
+        },
+        request=request,
+    )
 
 
 @router.post("/report", status_code=status.HTTP_204_NO_CONTENT)
-def report(body: AgentReport, host: CurrentHost, db: DbSession) -> Response:
-    """The machine's real state (FR-15). Overwrites the previous report."""
+def report(body: AgentReport, host: CurrentHost, db: DbSession, request: Request) -> Response:
+    """The machine's real state (FR-15) and how applying the latest document went. Overwrites the
+    previous report; a change in the results is recorded in the audit log."""
     host.agent_version = body.agent_version
     host.os_name = body.os_name
     host.os_version = body.os_version
     host.applied_generation = body.applied_generation
     inventory = body.inventory.model_dump(mode="json")
+    results = body.results.model_dump(mode="json") if body.results else None
     existing = db.get(HostReport, host.id)
     if existing is None:
         db.add(
@@ -161,11 +197,18 @@ def report(body: AgentReport, host: CurrentHost, db: DbSession) -> Response:
                 received_at=utcnow(),
                 applied_generation=body.applied_generation,
                 inventory=inventory,
+                results=results,
             )
         )
+        changed = results is not None
     else:
+        changed = results is not None and results != existing.results
         existing.received_at = utcnow()
         existing.applied_generation = body.applied_generation
         existing.inventory = inventory
+        if results is not None:
+            existing.results = results
+    if changed:
+        _audit_results(db, host, results, request)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -1,4 +1,4 @@
-"""The polling loop: check in, (from milestone 2) apply signed changes, report real state."""
+"""The polling loop: check in, apply newly signed changes, report real state and results."""
 
 from __future__ import annotations
 
@@ -10,17 +10,18 @@ import threading
 import time
 from collections.abc import Callable
 
-from . import __version__, inventory
+from . import __version__, document, inventory, keys, seal
 from .config import Config
 from .http import ApiClient, ApiError, Unauthorized
 from .storage import Identity, Store
+from .users import Applier
 
 log = logging.getLogger("pm_agent")
 
 MAX_BACKOFF_SECONDS = 300
 
 
-def _digest(value: dict) -> str:
+def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -35,6 +36,8 @@ class Agent:
         collect: Callable[[], dict] = inventory.collect,
         os_release: Callable[[], tuple[str, str]] = inventory.os_release,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        applier_factory: Callable[..., Applier] = Applier,
     ):
         self.config = config
         self.store = store
@@ -48,24 +51,108 @@ class Agent:
         self.collect = collect
         self.os_release = os_release
         self.clock = clock
+        self.wall_clock = wall_clock
+        self.applier_factory = applier_factory
+        self.admin_key = keys.load_p256_public_key(identity.admin_public_key)
+        self.agent_key = store.load_key()
         self._last_report_digest: str | None = None
         self._last_report_at: float | None = None
 
+    # --- desired state ---------------------------------------------------------------------
+
+    def _open_hash(self, sealed: str, username: str, password_id: str) -> str:
+        return seal.open_hash(sealed, self.agent_key, self.identity.host_id, username, password_id)
+
+    def _reject(self, state: dict, text: str, generation, reason: str) -> None:
+        log.error("Rejected desired state: %s", reason)
+        applied = int(state.get("applied_generation", 0))
+        gen = generation if type(generation) is int and generation >= 1 else max(applied, 1)
+        state["rejected"] = hashlib.sha256(text.encode()).hexdigest()
+        state["results"] = {"generation": gen, "error": reason, "users": []}
+        self.store.save_state(state)
+
+    def _receive(self, state: dict, body: dict) -> None:
+        text, signature, generation = body.get("document"), body.get("signature"), body.get("generation")
+        if not isinstance(text, str) or not isinstance(signature, str):
+            return self._reject(state, repr(body)[:1000], generation, "malformed response from the server")
+        if state.get("rejected") == hashlib.sha256(text.encode()).hexdigest():
+            return  # already rejected and reported
+        applied = int(state.get("applied_generation", 0))
+        saved = self.store.load_document()
+        if applied and saved and saved.get("document") == text and saved.get("generation") == applied:
+            return self._retry_if_due(state)  # the document we already have (e.g. If-None-Match was dropped)
+        try:
+            document.verify_signature(self.admin_key, text, signature)
+            doc = document.parse(text, host_id=self.identity.host_id)
+            if doc.generation != generation:
+                raise document.DocumentError("generation does not match the document")
+            if doc.generation <= applied:
+                raise document.DocumentError(
+                    f"generation {doc.generation} is not newer than the applied {applied} (possible replay)"
+                )
+        except document.DocumentError as exc:
+            return self._reject(state, text, generation, str(exc))
+        self.store.save_document({"generation": doc.generation, "document": text, "signature": signature})
+        self._apply(state, doc)
+
+    def _retry_if_due(self, state: dict) -> None:
+        retry_at = state.get("retry_at")
+        if retry_at is None or self.wall_clock() < retry_at:
+            return
+        saved = self.store.load_document()
+        if not saved:
+            state["retry_at"] = None
+            return
+        # Re-verify: the file is ours, but checking costs nothing.
+        try:
+            document.verify_signature(self.admin_key, saved["document"], saved["signature"])
+            doc = document.parse(saved["document"], host_id=self.identity.host_id)
+        except document.DocumentError as exc:
+            state["retry_at"] = None
+            return self._reject(state, saved["document"], saved.get("generation"), str(exc))
+        log.info("Retrying failed changes from generation %d", doc.generation)
+        self._apply(state, doc)
+
+    def _apply(self, state: dict, doc: document.Document) -> None:
+        managed = state.setdefault("managed", {})
+        applier = self.applier_factory(self.config, managed, self._open_hash)
+        results = applier.apply(doc, on_progress=lambda: self.store.save_state(state))
+        failed = [r for r in results if r["status"] == "failed"]
+        state["applied_generation"] = doc.generation
+        state["results"] = {"generation": doc.generation, "users": results}
+        state["retry_at"] = self.wall_clock() + self.config.report_every_seconds if failed else None
+        state.pop("rejected", None)
+        self.store.save_state(state)
+        log.info(
+            "Applied generation %d: %d changed, %d failed", doc.generation, len(results) - len(failed), len(failed)
+        )
+
+    # --- one check-in ----------------------------------------------------------------------
+
     def run_once(self) -> None:
         """One check-in. Raises Unauthorized if the machine was removed, ApiError on other failures."""
-        status, _document = self.client.request("GET", "/api/agent/state")
-        if status == 200:
-            # Signed desired-state documents arrive in milestone 2; this version only reports.
-            log.warning("Server sent a desired-state document; this agent version cannot apply it yet")
+        state = self.store.load_state()
+        applied = int(state.get("applied_generation", 0))
+        headers = {"If-None-Match": f'"{applied}"'} if applied else {}
+        status, body = self.client.request("GET", "/api/agent/state", headers=headers)
+        if status == 200 and body is not None:
+            self._receive(state, body)
+        else:
+            self._retry_if_due(state)
 
         state = self.store.load_state()
+        managed = state.get("managed", {})
+        inv = self.collect()
+        for u in inv["users"]:
+            u["managed"] = u["name"] in managed and managed[u["name"]].get("uid") == u["uid"]
         os_name, os_version = self.os_release()
         report = {
             "agent_version": __version__,
             "os_name": os_name,
             "os_version": os_version,
             "applied_generation": int(state.get("applied_generation", 0)),
-            "inventory": self.collect(),
+            "inventory": inv,
+            "results": state.get("results"),
         }
         digest = _digest(report)
         now = self.clock()
@@ -73,7 +160,7 @@ class Agent:
         if digest != self._last_report_digest or due:
             self.client.request("POST", "/api/agent/report", report)
             self._last_report_digest, self._last_report_at = digest, now
-            log.info("Reported %d local users", len(report["inventory"]["users"]))
+            log.info("Reported %d local users", len(inv["users"]))
 
     def run_forever(self, stop: threading.Event) -> None:
         """Poll until `stop` is set. Unauthorized (machine removed) propagates to the caller."""

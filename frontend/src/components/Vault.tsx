@@ -22,6 +22,7 @@ import { Icon, type IconName } from './Icon';
 import { Machines } from './Machines';
 import { SettingsDialog } from './SettingsDialog';
 import { useToast } from './Toast';
+import type { MachineLogin } from './UserDialog';
 
 type Filter = 'all' | 'favorites' | 'weak' | 'reused';
 type Section = 'logins' | 'machines' | 'activity';
@@ -184,6 +185,30 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
     setEditing(null);
   }
 
+  /** Create or update the login for a machine user; returns a function that undoes it. */
+  async function saveMachinePassword(login: MachineLogin): Promise<() => Promise<void>> {
+    const now = new Date().toISOString();
+    const existing = entries.find((e) => e.title === login.title && e.username === login.username);
+    if (existing) {
+      const { id, revision: _revision, createdAt: _createdAt, updatedAt: _updatedAt, ...previous } = existing;
+      const payload: LoginPayload = { ...previous, password: login.password, passwordChangedAt: now };
+      const item = await api.updateItem(id, await encryptEntry(session.vaultKey, id, payload), existing.revision);
+      setEntries((prev) => prev.map((e) => (e.id === id ? toEntry(item, payload) : e)));
+      return async () => {
+        const restored = await api.updateItem(id, await encryptEntry(session.vaultKey, id, previous), item.revision);
+        setEntries((prev) => prev.map((e) => (e.id === id ? toEntry(restored, previous) : e)));
+      };
+    }
+    const id = crypto.randomUUID();
+    const payload: LoginPayload = { ...login, url: '', favorite: false, passwordChangedAt: now };
+    const item = await api.createItem(id, await encryptEntry(session.vaultKey, id, payload));
+    setEntries((prev) => [...prev, toEntry(item, payload)]);
+    return async () => {
+      await api.deleteItem(id);
+      setEntries((prev) => prev.filter((e) => e.id !== id));
+    };
+  }
+
   async function deleteEntry() {
     if (!editing || editing === 'new') return;
     await api.deleteItem(editing.id);
@@ -266,7 +291,14 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
       </header>
 
       <main className="content">
-        {section === 'machines' && <Machines api={api} vaultKey={session.vaultKey} onError={reportError} />}
+        {section === 'machines' && (
+          <Machines
+            api={api}
+            vaultKey={session.vaultKey}
+            onError={reportError}
+            onSavePassword={saveMachinePassword}
+          />
+        )}
         {section === 'activity' && <Activity api={api} onError={reportError} />}
         {section === 'logins' && (
           <>

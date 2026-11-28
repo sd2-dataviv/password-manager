@@ -112,6 +112,7 @@ ALICE = {
     "account_expires": None,
     "password_max_days": 99999,
     "ssh_key_count": 2,
+    "managed": False,
 }
 
 

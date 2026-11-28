@@ -9,6 +9,7 @@ const PATHS = {
       <path d="M7 11V7a5 5 0 0 1 10 0v4" />
     </>
   ),
+  back: <polyline points="15 18 9 12 15 6" />,
   plus: (
     <>
       <line x1="12" y1="5" x2="12" y2="19" />

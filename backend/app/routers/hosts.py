@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .. import audit
 from ..deps import AppSettings, Current, DbSession, password_mode_only
+from ..desired_state import InvalidDocument, describe_changes, parse_document, state_message
 from ..fleet_crypto import InvalidKey, fingerprint, load_p256_public_key, trust_message, verify_signature
 from ..fleet_schemas import (
     AuditEventOut,
@@ -21,9 +22,11 @@ from ..fleet_schemas import (
     HostReportOut,
     SigningKeyCreate,
     SigningKeyOut,
+    StateOut,
+    StateUpload,
     TrustRequest,
 )
-from ..models import AdminSigningKey, AuditEvent, EnrollmentToken, Host, HostReport, utcnow
+from ..models import AdminSigningKey, AuditEvent, EnrollmentToken, Host, HostReport, HostState, utcnow
 from ..security import hash_token, new_session_token
 
 router = APIRouter(prefix="/api", tags=["machines"], dependencies=[password_mode_only])
@@ -64,6 +67,7 @@ def _host_out(
         trust_signature=host.trust_signature,
         trusted_at=host.trusted_at,
         applied_generation=host.applied_generation,
+        desired_generation=host.desired_generation,
         enrolled_at=host.enrolled_at,
         last_seen_at=host.last_seen_at,
         last_seen_ip=host.last_seen_ip,
@@ -194,12 +198,91 @@ def get_host(host_id: uuid.UUID, current: Current, db: DbSession, settings: AppS
                 "received_at": report.received_at,
                 "applied_generation": report.applied_generation,
                 "inventory": report.inventory,
+                "results": report.results,
             }
         )
         if report
         else None
     )
     return _host_out(host, settings, HostDetail, report=report_out)
+
+
+# --- Desired state (signed in the browser) ------------------------------------------------
+
+
+def _latest_state(db: DbSession, host_id: uuid.UUID) -> HostState | None:
+    return db.scalar(select(HostState).where(HostState.host_id == host_id).order_by(HostState.generation.desc()))
+
+
+@router.get("/hosts/{host_id}/state", response_model=StateOut)
+def get_state(host_id: uuid.UUID, current: Current, db: DbSession) -> HostState:
+    """The latest signed document. The browser checks its own signature before building on it."""
+    _owned_host(db, current.user.id, host_id)
+    state = _latest_state(db, host_id)
+    if state is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No users are managed on this machine yet")
+    return state
+
+
+@router.put("/hosts/{host_id}/state", response_model=StateOut, status_code=status.HTTP_201_CREATED)
+def put_state(host_id: uuid.UUID, body: StateUpload, current: Current, db: DbSession, request: Request) -> HostState:
+    """Publish the next generation. It must be signed by the admin key and be exactly current + 1."""
+    host = _owned_host(db, current.user.id, host_id, lock=True)  # serializes concurrent publishes
+    if host.trusted_at is None:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the machine's fingerprint first")
+    signing_key = _signing_key(db, current.user.id)
+    if signing_key is None or not verify_signature(
+        load_p256_public_key(signing_key.public_key), body.signature, state_message(body.document)
+    ):
+        db.rollback()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid signature")
+    try:
+        new = parse_document(body.document)
+    except InvalidDocument as exc:
+        db.rollback()
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
+    if new.host_id != host.id or new.generation != body.generation:
+        db.rollback()
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Document is for another machine or generation")
+
+    previous = _latest_state(db, host.id)
+    current_generation = previous.generation if previous else 0
+    if body.generation != current_generation + 1:
+        db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This machine was changed elsewhere in the meantime. Reload it and try again.",
+        )
+
+    state = HostState(
+        host_id=host.id,
+        generation=body.generation,
+        document=body.document,
+        signature=body.signature,
+        created_at=utcnow(),
+    )
+    db.add(state)
+    host.desired_generation = body.generation
+    old = parse_document(previous.document) if previous else None
+    for action, username, details in describe_changes(old, new):
+        audit.record(
+            db,
+            user_id=current.user.id,
+            actor="admin",
+            action=action,
+            host=host,
+            target=username,
+            outcome="requested",
+            details=details,
+            request=request,
+        )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "This generation was already published") from None
+    return state
 
 
 @router.post("/hosts/{host_id}/trust", response_model=HostOut)

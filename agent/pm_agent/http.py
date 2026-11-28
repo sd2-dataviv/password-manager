@@ -56,8 +56,10 @@ class ApiClient:
             context.load_verify_locations(cafile=ca_file)
         self._opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirect())
 
-    def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict | None]:
-        headers = {"Accept": "application/json", "User-Agent": f"pm-agent/{__version__}"}
+    def request(
+        self, method: str, path: str, body: dict | None = None, headers: dict[str, str] | None = None
+    ) -> tuple[int, dict | None]:
+        headers = {"Accept": "application/json", "User-Agent": f"pm-agent/{__version__}", **(headers or {})}
         data = None
         if body is not None:
             data = json.dumps(body).encode()

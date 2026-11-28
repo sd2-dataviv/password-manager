@@ -4,8 +4,9 @@ import { checkHostTrust, createSigningKey, loadSigningKey, type AdminSigningKey,
 import { formatRelative } from '../lib/format';
 import { AddMachineDialog } from './AddMachineDialog';
 import { Icon } from './Icon';
-import { MachineDialog } from './MachineDialog';
+import { MachinePage } from './MachinePage';
 import { useToast } from './Toast';
+import type { SavePassword } from './UserDialog';
 
 const REFRESH_MS = 15_000;
 
@@ -19,9 +20,11 @@ interface MachinesProps {
   api: VaultApi;
   vaultKey: CryptoKey;
   onError: (err: unknown) => void;
+  /** Saves a machine user's password in the vault (shared with the Logins list). */
+  onSavePassword: SavePassword;
 }
 
-export function Machines({ api, vaultKey, onError }: MachinesProps) {
+export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesProps) {
   const notify = useToast();
   const [keyState, setKeyState] = useState<KeyState>({ status: 'loading' });
   const [creating, setCreating] = useState(false);
@@ -113,6 +116,25 @@ export function Machines({ api, vaultKey, onError }: MachinesProps) {
   const key = keyState.key;
   const open = hosts?.find((h) => h.id === openId) ?? null;
 
+  if (open) {
+    return (
+      <MachinePage
+        api={api}
+        host={open}
+        trust={trust.get(open.id)}
+        signingKey={key}
+        onBack={() => setOpenId(null)}
+        onChanged={refresh}
+        onRemoved={(h) => {
+          setOpenId(null);
+          setHosts((prev) => prev?.filter((x) => x.id !== h.id) ?? null);
+          notify(`“${h.name}” removed.`);
+        }}
+        onSavePassword={onSavePassword}
+      />
+    );
+  }
+
   return (
     <>
       <div className="toolbar">
@@ -132,7 +154,7 @@ export function Machines({ api, vaultKey, onError }: MachinesProps) {
             <Icon name="server" />
           </span>
           <h2>No machines yet</h2>
-          <p>Add an Ubuntu 22.04 or 24.04 machine to see its local users here.</p>
+          <p>Add an Ubuntu 22.04 or 24.04 machine to manage its local users from here.</p>
           <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
             <Icon name="plus" /> Add machine
           </button>
@@ -146,22 +168,6 @@ export function Machines({ api, vaultKey, onError }: MachinesProps) {
       )}
 
       {adding && <AddMachineDialog api={api} signingKey={key} onClose={() => setAdding(false)} onChanged={refresh} />}
-
-      {open && (
-        <MachineDialog
-          api={api}
-          host={open}
-          trust={trust.get(open.id)}
-          signingKey={key}
-          onClose={() => setOpenId(null)}
-          onChanged={refresh}
-          onRemoved={(h) => {
-            setOpenId(null);
-            setHosts((prev) => prev?.filter((x) => x.id !== h.id) ?? null);
-            notify(`“${h.name}” removed.`);
-          }}
-        />
-      )}
     </>
   );
 }
@@ -190,6 +196,11 @@ function MachineRow({ host, trust, onOpen }: { host: HostInfo; trust: HostTrust 
       <div className="entry-badges machine-badges">
         {trust?.state === 'pending' && <span className="badge badge-warn">Needs confirmation</span>}
         {trust?.state === 'tampered' && <span className="badge badge-danger">Key changed</span>}
+        {host.applied_generation < host.desired_generation && (
+          <span className="badge badge-muted" title="Changes are waiting to be applied">
+            Pending
+          </span>
+        )}
         {host.online ? (
           <span className="badge badge-ok">Online</span>
         ) : (

@@ -13,12 +13,12 @@ RestartSec=10
 # 78 = not enrolled, or the machine was removed in the password manager: don't loop.
 RestartPreventExitStatus=78
 
-# Sandboxing. Milestone 1 only reads the user database, so /etc and /home are read-only;
-# later milestones open exactly the paths that user management writes.
+# Sandboxing. The whole filesystem is read-only except what user management writes:
+# the account files in /etc, home directories, mail spools and login records.
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=read-only
+ReadWritePaths=/etc /home -/var/mail -/var/spool/mail -/var/log -/var/lib/lastlog
 StateDirectory=pm-agent
 StateDirectoryMode=0700
 PrivateTmp=yes
@@ -35,8 +35,9 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
-# Read users' ~/.ssh/authorized_keys; nothing else needs privileges yet.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+# What useradd/usermod/userdel/chpasswd/chage/pkill need, and nothing else (no CAP_SYS_ADMIN,
+# CAP_NET_*, CAP_SYS_MODULE, ...).
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL CAP_AUDIT_WRITE
 MemoryMax=100M
 
 [Install]

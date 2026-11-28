@@ -1,5 +1,6 @@
 """Enrollment, admin-key pinning, the polling loop and the HTTP client, against a fake server."""
 
+import os
 import threading
 
 import pytest
@@ -174,6 +175,17 @@ def test_run_without_enrollment_exits_with_config_error(insecure_config, tmp_pat
 
 
 # --- HTTP client ---------------------------------------------------------------------------
+
+
+def test_only_one_agent_runs_at_a_time(server, insecure_config, tmp_path, capsys):
+    import fcntl
+
+    state_dir = str(tmp_path / "state")
+    assert enroll(server, insecure_config, state_dir) == 0
+    with open(os.path.join(state_dir, "run.lock"), "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # an agent already running
+        assert cli.main(["--config", insecure_config, "--state-dir", state_dir, "run"]) == 78
+    assert "already running" in capsys.readouterr().err
 
 
 def test_redirects_are_refused_so_the_token_is_not_forwarded(server):

@@ -30,6 +30,8 @@ class Store:
         self.key_path = os.path.join(directory, "agent_key.pem")
         self.identity_path = os.path.join(directory, "identity.json")
         self.state_path = os.path.join(directory, "state.json")
+        # The last signed document received (re-verified before any retry).
+        self.document_path = os.path.join(directory, "document.json")
 
     def ensure_directory(self) -> None:
         os.makedirs(self.directory, mode=0o700, exist_ok=True)
@@ -82,7 +84,7 @@ class Store:
             return keys.load_private_key_pem(f.read())
 
     def forget(self) -> None:
-        for path in (self.identity_path, self.state_path, self.key_path):
+        for path in (self.identity_path, self.state_path, self.document_path, self.key_path):
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -95,3 +97,9 @@ class Store:
 
     def save_state(self, state: dict) -> None:
         self._write(self.state_path, json.dumps(state, indent=2, sort_keys=True).encode())
+
+    def load_document(self) -> dict | None:
+        return self._read_json(self.document_path)
+
+    def save_document(self, signed: dict) -> None:
+        self._write(self.document_path, json.dumps(signed).encode())

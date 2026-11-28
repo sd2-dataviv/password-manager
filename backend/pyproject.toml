@@ -13,7 +13,7 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC"]
 ignore = ["B008"]  # FastAPI Depends() in defaults
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S105", "S106"]
+"tests/**" = ["S101", "S105", "S106", "S604"]  # S604: `shell=` here is a login shell, not subprocess
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
