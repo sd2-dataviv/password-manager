@@ -27,15 +27,22 @@ BROWSER_HASH = (
 SSH_OPTS = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5"
 
 
-class Publisher:
-    """The browser's side of milestone 2: builds, seals, signs and publishes each generation."""
+V2_DEFAULTS = {"sudo": False, "groups": [], "ssh_keys": [], "expires": None, "max_days": None, "warn_days": None}
 
-    def __init__(self, browser, host: dict, machine):
-        self.browser, self.host, self.machine = browser, host, machine
+
+class Publisher:
+    """The browser's side: builds, seals, signs and publishes each generation.
+
+    Version 1 documents are what milestone 2 browsers published; version 2 adds access (milestone 3).
+    """
+
+    def __init__(self, browser, host: dict, machine, *, version: int = 1):
+        self.browser, self.host, self.machine, self.version = browser, host, machine, version
         self.agent_key = serialization.load_der_public_key(base64.b64decode(host["agent_public_key"]))
         self.generation = 0
         self.users: dict[str, dict] = {}
         self.deleted: list[dict] = []
+        self.groups: dict[str, dict] = {}
 
     def password(self, name: str, password: str, *, force_change: bool, pw_hash: str | None = None) -> dict:
         if pw_hash is None:  # the container's glibc stands in for the browser here
@@ -47,7 +54,8 @@ class Publisher:
 
     def put(self, name: str, **fields) -> None:
         base = self.users.get(name) or {"name": name, "gecos": "", "shell": "/bin/bash", "create_home": True}
-        self.users[name] = {"locked": False, "password": None, **base, **fields}
+        defaults = {"locked": False, "password": None, **(V2_DEFAULTS if self.version == 2 else {})}
+        self.users[name] = {**defaults, **base, **fields}
 
     def delete(self, name: str, *, remove_home: bool, kill_sessions: bool) -> None:
         del self.users[name]
@@ -57,16 +65,17 @@ class Publisher:
 
     def publish(self) -> None:
         self.generation += 1
-        doc = json.dumps(
-            {
-                "v": 1,
-                "host_id": self.host["id"],
-                "generation": self.generation,
-                "issued_at": "2026-11-28T12:00:00Z",
-                "users": list(self.users.values()),
-                "deleted": self.deleted,
-            }
-        )
+        body = {
+            "v": self.version,
+            "host_id": self.host["id"],
+            "generation": self.generation,
+            "issued_at": "2026-11-28T12:00:00Z",
+            "users": list(self.users.values()),
+            "deleted": self.deleted,
+        }
+        if self.version == 2:
+            body["groups"] = list(self.groups.values())
+        doc = json.dumps(body)
         signature = sign_raw(self.browser.signing_key, b"pm:state:v1\n" + doc.encode())
         resp = self.browser.api.put(
             f"/api/hosts/{self.host['id']}/state",
@@ -92,11 +101,25 @@ def ssh_password(machine, user: str, password: str):
     )
 
 
-def ssh_key(machine, user: str):
+def ssh_key(machine, user: str, key: str = "/root/test_key", command: str = "whoami"):
     return machine(
-        f"ssh {SSH_OPTS} -o BatchMode=yes -o PasswordAuthentication=no -i /root/test_key {user}@127.0.0.1 whoami",
+        f"ssh {SSH_OPTS} -o BatchMode=yes -o PasswordAuthentication=no -i {key} {user}@127.0.0.1 "
+        + shlex.quote(command),
         check=False,
     )
+
+
+def enroll(browser, machine, *, version: int = 1) -> Publisher:
+    """Register, enroll the container, confirm its key, and return a publisher for it."""
+    browser.register()
+    machine(
+        f"echo {browser.enrollment_token()} | pm-agent enroll --server {SERVER_FROM_CONTAINER} --token - "
+        f"--admin-key {browser.fingerprint}"
+    )
+    assert machine("timeout 6 pm-agent run", check=False).returncode == 124
+    [host] = browser.api.get("/api/hosts").json()
+    browser.trust(host)
+    return Publisher(browser, host, machine, version=version)
 
 
 @pytest.fixture(scope="module")
@@ -114,15 +137,7 @@ def sshd(machine):
 
 
 def test_m2_users_end_to_end(browser, machine, sshd):
-    browser.register()
-    machine(
-        f"echo {browser.enrollment_token()} | pm-agent enroll --server {SERVER_FROM_CONTAINER} --token - "
-        f"--admin-key {browser.fingerprint}"
-    )
-    assert machine("timeout 6 pm-agent run", check=False).returncode == 124
-    [host] = browser.api.get("/api/hosts").json()
-    browser.trust(host)
-    pub = Publisher(browser, host, machine)
+    pub = enroll(browser, machine)  # version 1 documents, as milestone 2 browsers sent them
 
     # --- FR-4/5/6: create two users -------------------------------------------------------
     pub.put("alice", gecos="Alice Doe", password=pub.password("alice", "", force_change=False, pw_hash=BROWSER_HASH))

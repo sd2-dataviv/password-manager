@@ -118,7 +118,7 @@ def enrolled_agent(server, insecure_config, tmp_path):
         Config(allow_insecure_http=True, report_every_seconds=300),
         store,
         store.load_identity(),
-        collect=lambda: users,
+        collect=lambda **_: users,
         os_release=lambda: ("Ubuntu", "24.04"),
         clock=lambda: now[0],
     )

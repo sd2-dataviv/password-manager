@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { HostInfo, HostReport } from '../lib/api';
 import { copySecret } from '../lib/clipboard';
 import type { AdminSigningKey } from '../lib/fleet';
 import {
   GECOS_RE,
   MIN_PASSWORD_LENGTH,
+  NO_ACCESS,
   SHELLS,
   sealNewPassword,
   usernameProblem,
@@ -12,6 +13,7 @@ import {
   type DocUser,
 } from '../lib/hostState';
 import { generatePassword } from '../lib/passwordTools';
+import { keyFingerprint, keyTypeLabel, MAX_KEYS, parseKeyList } from '../lib/sshkeys';
 import { Icon } from './Icon';
 import { Modal } from './Modal';
 import { PasswordField } from './PasswordField';
@@ -47,6 +49,12 @@ const generate = () =>
 
 export const vaultTitle = (username: string, host: HostInfo) => `${username}@${host.name}`;
 
+const MAX_AGE_DAYS = 99_999;
+const DAYS_RE = /^\d{1,5}$/;
+
+/** "" for null, so the number inputs can be left empty. */
+const daysText = (value: number | null) => (value === null ? '' : String(value));
+
 export function UserDialog({
   mode,
   host,
@@ -68,14 +76,75 @@ export function UserDialog({
   const [typed, setTyped] = useState('');
   const [forceChange, setForceChange] = useState(true);
   const [saveTyped, setSaveTyped] = useState(true);
+  const access = base ?? NO_ACCESS;
+  const [sudo, setSudo] = useState(access.sudo);
+  const [groups, setGroups] = useState<string[]>(access.groups);
+  const [keysText, setKeysText] = useState(access.ssh_keys.join('\n'));
+  const [expires, setExpires] = useState(access.expires ?? '');
+  const [maxDays, setMaxDays] = useState(daysText(access.max_days));
+  const [warnDays, setWarnDays] = useState(daysText(access.warn_days));
+  const [fingerprints, setFingerprints] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const needsPassword = mode.kind !== 'edit';
+  const showAccess = mode.kind !== 'password';
   const password = passwordMode === 'generate' ? generated : typed;
   // A generated password exists nowhere else, so it's always saved.
   const saveToVault = passwordMode === 'generate' || saveTyped;
-  const shells: string[] = SHELLS.includes(shell as (typeof SHELLS)[number]) ? [...SHELLS] : [shell, ...SHELLS];
+
+  // What this machine's agent.conf allows. Agents before 0.3 don't say, so only the defaults are offered.
+  const limits = report?.inventory.limits ?? null;
+  const onMachine = new Set((report?.inventory.groups ?? []).map((g) => g.name));
+  const managedGroups = desired.groups.map((g) => g.name);
+  const allowed = new Set(limits?.groups ?? []);
+  // The app's own groups are created before users are changed, so they can be picked straight away.
+  const groupUsable = (g: string) => managedGroups.includes(g) || (allowed.has(g) && onMachine.has(g));
+  const groupOptions = [
+    ...new Set([...(limits?.groups ?? []).filter((g) => g !== 'sudo'), ...managedGroups, ...groups]),
+  ];
+  const sudoUsable = allowed.has('sudo') && onMachine.has('sudo');
+
+  const installed: string[] = limits?.shells.length ? limits.shells : [...SHELLS];
+  const shells = installed.includes(shell) ? installed : [shell, ...installed];
+
+  const keyCheck = useMemo(() => parseKeyList(keysText), [keysText]);
+  useEffect(() => {
+    let live = true;
+    Promise.all(keyCheck.keys.map((k) => keyFingerprint(k.blob))).then((f) => live && setFingerprints(f));
+    return () => {
+      live = false;
+    };
+  }, [keyCheck]);
+
+  const today = new Date().toISOString().slice(0, 10);
+
+  function toggleGroup(group: string, on: boolean) {
+    setGroups((current) => (on ? [...current, group] : current.filter((g) => g !== group)));
+  }
+
+  /** The access settings as they go in the document, or an error message. */
+  function accessSettings(): Pick<DocUser, keyof typeof NO_ACCESS> | string {
+    if (!showAccess) return access;
+    if (keyCheck.errors.length) return `Fix the SSH keys first. ${keyCheck.errors[0]}`;
+    if (expires && !/^\d{4}-\d\d-\d\d$/.test(expires)) return 'Enter the expiry date as YYYY-MM-DD.';
+    const max = maxDays.trim();
+    const warn = warnDays.trim();
+    if (max && (!DAYS_RE.test(max) || Number(max) < 1 || Number(max) > MAX_AGE_DAYS)) {
+      return `Password expiry must be between 1 and ${MAX_AGE_DAYS} days, or empty for never.`;
+    }
+    if (warn && (!DAYS_RE.test(warn) || Number(warn) > MAX_AGE_DAYS)) {
+      return `The warning must be between 0 and ${MAX_AGE_DAYS} days, or empty for the default.`;
+    }
+    return {
+      sudo,
+      groups: [...new Set(groups)].filter((g) => g !== 'sudo').sort(),
+      ssh_keys: keyCheck.keys.map((k) => k.line),
+      expires: expires || null,
+      max_days: max ? Number(max) : null,
+      warn_days: max && warn ? Number(warn) : null,
+    };
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -89,6 +158,8 @@ export function UserDialog({
     if (needsPassword && passwordMode === 'type' && [...password].length < MIN_PASSWORD_LENGTH) {
       return setError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
     }
+    const settings = accessSettings();
+    if (typeof settings === 'string') return setError(settings);
 
     setBusy(true);
     let undo: (() => Promise<void>) | null = null;
@@ -114,6 +185,7 @@ export function UserDialog({
         create_home: createHome,
         locked: base?.locked ?? false,
         password: docPassword,
+        ...settings,
       });
       onClose();
     } catch (err) {
@@ -127,7 +199,7 @@ export function UserDialog({
     mode.kind === 'create' ? 'New user' : mode.kind === 'edit' ? `Edit ${mode.user.name}` : `New password for ${name}`;
 
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal title={title} onClose={onClose} wide={showAccess}>
       <form className="form" onSubmit={submit}>
         {mode.kind === 'create' && (
           <div className="field">
@@ -179,6 +251,145 @@ export function UserDialog({
             <input type="checkbox" checked={createHome} onChange={(e) => setCreateHome(e.target.checked)} />
             <span>Create a home directory (/home/{name.trim() || 'username'})</span>
           </label>
+        )}
+
+        {showAccess && (
+          <fieldset className="form-section">
+            <legend>Access</legend>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={sudo}
+                onChange={(e) => setSudo(e.target.checked)}
+                disabled={!sudo && !sudoUsable}
+              />
+              <span>
+                Administrator: can run commands as root with sudo
+                {!sudoUsable && ' (not allowed on this machine)'}
+              </span>
+            </label>
+            <div className="field">
+              <span className="field-label">Groups</span>
+              {groupOptions.length === 0 ? (
+                <p className="meta">
+                  {limits
+                    ? 'This machine allows no other groups. Create one below, or add it to allowed_groups in /etc/pm-agent/agent.conf.'
+                    : 'Upgrade the agent on this machine to choose groups.'}
+                </p>
+              ) : (
+                <div className="chip-row">
+                  {groupOptions.map((g) => {
+                    const usable = groupUsable(g);
+                    const checked = groups.includes(g);
+                    return (
+                      <label
+                        key={g}
+                        className="chip-toggle"
+                        title={
+                          usable
+                            ? managedGroups.includes(g)
+                              ? 'Created by the password manager'
+                              : undefined
+                            : allowed.has(g)
+                              ? 'This group does not exist on the machine'
+                              : 'Not allowed by /etc/pm-agent/agent.conf'
+                        }
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={!usable && !checked}
+                          onChange={(e) => toggleGroup(g, e.target.checked)}
+                        />
+                        <span className={usable ? undefined : 'chip-unavailable'}>{g}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="field">
+              <label htmlFor="user-keys">SSH public keys</label>
+              <textarea
+                id="user-keys"
+                className="mono key-input"
+                rows={3}
+                value={keysText}
+                onChange={(e) => setKeysText(e.target.value)}
+                placeholder="ssh-ed25519 AAAA… alice@laptop"
+                spellCheck={false}
+                autoComplete="off"
+                autoCapitalize="off"
+              />
+              {keyCheck.errors.length > 0 ? (
+                <ul className="key-errors" role="alert">
+                  {keyCheck.errors.map((e) => (
+                    <li key={e}>{e}</li>
+                  ))}
+                </ul>
+              ) : keyCheck.keys.length > 0 ? (
+                <ul className="key-list">
+                  {keyCheck.keys.map((k, i) => (
+                    <li key={k.line}>
+                      <span className="badge badge-muted">{keyTypeLabel(k)}</span>
+                      <span className="mono truncate">{fingerprints[i] ?? '…'}</span>
+                      {k.comment && <span className="meta truncate">{k.comment}</span>}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="meta">
+                  One per line, up to {MAX_KEYS}. Ed25519, ECDSA or RSA of 3072 bits or more; no options such as
+                  command=. Keys added on the machine by hand are kept.
+                </p>
+              )}
+            </div>
+
+            <div className="field-grid">
+              <div className="field">
+                <label htmlFor="user-expires">Account expires</label>
+                <input
+                  id="user-expires"
+                  type="date"
+                  value={expires}
+                  onChange={(e) => setExpires(e.target.value)}
+                  min="2000-01-01"
+                  max="9999-12-31"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="user-max-days">Password expires after (days)</label>
+                <input
+                  id="user-max-days"
+                  inputMode="numeric"
+                  value={maxDays}
+                  onChange={(e) => setMaxDays(e.target.value.replace(/\D/g, ''))}
+                  placeholder="Never"
+                  maxLength={5}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="user-warn-days">Warn (days before)</label>
+                <input
+                  id="user-warn-days"
+                  inputMode="numeric"
+                  value={warnDays}
+                  onChange={(e) => setWarnDays(e.target.value.replace(/\D/g, ''))}
+                  placeholder="7"
+                  maxLength={5}
+                  disabled={!maxDays}
+                />
+              </div>
+            </div>
+            <p className="meta">
+              {expires && expires <= today
+                ? 'The expiry date has passed: the account won’t be able to log in.'
+                : expires
+                  ? `The account can’t log in from ${expires} on. Leave empty for never.`
+                  : 'Leave empty for an account and password that never expire.'}
+            </p>
+          </fieldset>
         )}
 
         {needsPassword && (

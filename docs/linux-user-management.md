@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **Status** | Approved 2026-11-28. Milestones 1 and 2 built; milestone 2 awaiting sign-off. |
+| **Status** | Approved 2026-11-28. Milestones 1–3 built; milestone 2 verified on a real machine, milestone 3 awaiting sign-off. |
 | **Feature** | Manage local users on Ubuntu machines from the password manager |
 | **Scope decided** | Agent on each machine · Ubuntu 22.04 / 24.04 LTS · one admin · users, passwords, `sudo`, groups, SSH keys, expiry |
 | **Decisions** | [Section 9](#9-decisions) |
@@ -143,7 +143,12 @@ The document is stored and transmitted as the exact signed bytes; the agent veri
 - `sealed_hash` is the password's SHA-512-crypt hash, encrypted to this machine's agent key. Only that agent can open it.
 - Deletions: a user removed from `users` is deleted by the agent, using the options recorded with that change.
 
-As built in milestone 2, `v: 1` carries only what M2 manages: `name`, `gecos`, `shell`, `create_home`, `locked` and `password` (`id`, `sealed_hash`, `force_change`) per user, plus `deleted`: `[{name, remove_home, kill_sessions, since}]`, the options for each pending deletion, kept until the machine has applied it. Agents reject unknown fields, so the fields above that later milestones add (`groups`, `sudo`, `ssh_keys`, expiry, `adopted`) come with an agent update.
+As built in milestone 2, `v: 1` carries only what M2 manages: `name`, `gecos`, `shell`, `create_home`, `locked` and `password` (`id`, `sealed_hash`, `force_change`) per user, plus `deleted`: `[{name, remove_home, kill_sessions, since}]`, the options for each pending deletion, kept until the machine has applied it. Milestone 3 adds `v: 2`. Every field is required (agents reject missing and unknown ones):
+
+- top level: `groups: [{name, gid}]`, the groups the app creates (`gid` 1000–59999, or `null` for the next free one);
+- per user: `sudo` (bool), `groups` (sorted, no duplicates, never `sudo`), `ssh_keys` (up to 100 `authorized_keys` lines: Ed25519, ECDSA or RSA ≥ 3072 bits, security-key variants allowed, no options), `expires` (`YYYY-MM-DD` or `null`), `max_days` (1–99999 or `null` for no maximum) and `warn_days` (0–99999 or `null` for the default of 7).
+
+Compared with the sketch above, ageing moved out of `password` (it applies whether or not the app set the password) and `account_expires` became `expires`; `adopted` comes with M4. Agents 0.3+ and the server accept both versions, and a `v: 1` document may not carry `v: 2` fields. The browser reads a stored `v: 1` document as `v: 2` with no access settings and always publishes `v: 2`. Agents before 0.3 refuse that with "unsupported document version", and the machine page asks for an agent upgrade.
 
 ### 3.2 Flows
 
@@ -327,8 +332,8 @@ Each milestone ends with passing CI, a demo on a real Ubuntu VM, and your sign-o
 | Milestone | Scope | Requirements |
 | --- | --- | --- |
 | **M1: Machines & visibility** ✅ done | Data model and migrations, audit log, admin signing key setup, enrollment with fingerprint confirmation, agent skeleton (polling, real-state reports), Machines and Activity pages (read-only) | FR-1–3, FR-18, NFR-4–5 |
-| **M2: Users & passwords** ✅ built, awaiting sign-off | Signed documents end to end; create, lock, unlock and delete users; shell; passwords (generate, save to vault, SHA-512-crypt, sealing); force change; rotation | FR-4–6, FR-12–13, FR-17 |
-| **M3: Access** | `sudo`, groups and managed groups, SSH keys, expiry and aging, local safety settings | FR-7–11, FR-20 |
+| **M2: Users & passwords** ✅ done | Signed documents end to end; create, lock, unlock and delete users; shell; passwords (generate, save to vault, SHA-512-crypt, sealing); force change; rotation | FR-4–6, FR-12–13, FR-17 |
+| **M3: Access** ✅ built, awaiting sign-off | `sudo`, groups and managed groups, SSH keys, expiry and aging, local safety settings | FR-7–11, FR-20 |
 | **M4: Drift, adoption, release** | Drift detection and resolution, adopting existing users, bulk apply, `.deb` packaging in CI, operator docs | FR-14–16, FR-19 |
 
 **Deployment:** the server ships through the existing Docker/Caddy stack. The agent is installed with `sudo apt install ./pm-agent_<version>_all.deb`, followed by the enrollment command from the UI. Machines only need outbound HTTPS access to the app URL.
@@ -361,6 +366,20 @@ What was built, and where it differs in detail from the design above:
 | Agent sandbox | `agent/packaging/pm-agent.service` | Read-write: `/etc`, `/home`, mail spools, `/var/log` and lastlog. Capabilities: exactly what `useradd`, `usermod`, `chpasswd`, `userdel` and `pkill` need. |
 | Browser | `components/MachinePage.tsx`, `UserDialog.tsx` | A machine opens as a page: managed users with *Active / Locked* and *Pending / Failed / Not on machine*, actions (edit, new password, lock/unlock, delete with keep-home and end-sessions options), the other users read-only, and recent activity. If someone else published first (409), the page reloads and asks to retry. |
 | Tests | `backend/tests/test_host_state.py`, `agent/tests/test_users.py`, `test_document_seal.py`, `test_service_documents.py`, `frontend/src/lib/*.test.ts`, `agent/e2e/test_users_e2e.py` | Agent tests run the real `useradd`, `usermod`, `chpasswd`, `chage` and `userdel` as root in Ubuntu 22.04 and 24.04. Vectors in both directions check that browser and agent seal identically and that glibc accepts the browser's hashes. The end-to-end test logs in over real SSH: the password works, a forced change is demanded, locking blocks both password and key logins, rotation replaces the password, and deleting a logged-in user ends their session and keeps the home directory. |
+
+### 8.3 Milestone 3 implementation notes
+
+| Area | Where | Notes |
+| --- | --- | --- |
+| Documents | `agent/pm_agent/document.py`, `backend/app/fleet_schemas.py`, `frontend/src/lib/hostState.ts` | Version 2 as in 3.1. The audit log names SSH keys by their SHA256 fingerprint and comment, never the key itself, and records `group.created` / `group.deleted`. `changes.applied` lists group results too. |
+| Order of work | `agent/pm_agent/users.py` | Delete users → create the app's groups → apply users → delete the app's groups that are no longer wanted. A new group can therefore be used by a user in the same document, and a group is only deleted once its members are out of it. A group that is someone's primary group is not deleted, and the failure is reported. |
+| Groups (FR-7–9) | `users.py` | A user may only be put in groups listed in `allowed_groups` in `/etc/pm-agent/agent.conf` (default `sudo, docker, adm, users`) or created by the app. Everything is checked before anything runs, so asking for `docker` on a machine without Docker fails that user without half-creating them. Membership is changed as a difference from the last applied document (`gpasswd --add` / `--delete`), so memberships added by hand stay. The app never creates or deletes a group named in `allowed_groups` or reserved. |
+| SSH keys (FR-10) | `agent/pm_agent/sshkeys.py`, `frontend/src/lib/sshkeys.ts` | Browser, server and agent check the same rules, and the browser shows each key's fingerprint as `ssh-keygen -l` does. The agent writes only the block between `# BEGIN pm-agent` and `# END pm-agent` in `~/.ssh/authorized_keys`, keeping keys added by hand. It writes as the user (`setpriv --reuid/--regid --init-groups` running `python3 -I`), with `O_NOFOLLOW`. It refuses a `~/.ssh` that is a symlink or not owned by the user, and replaces the file atomically (mode 600; `~/.ssh` 700), so a user can't trick root into writing elsewhere. |
+| Expiry and ageing (FR-11) | `users.py` | Locking and expiry are now separate. Lock is `usermod --lock`; the account's expiry date is `0` while locked, otherwise `expires` (or none). `max_days` → `chage --maxdays` (`-1`, no maximum, when `null`); `warn_days` → `chage --warndays` (7 when `null`). Users created by agent 0.2 are migrated by their first `v: 2` document. |
+| Reports (FR-20) | `agent/pm_agent/inventory.py`, `service.py` | Inventory adds `groups` and `limits`. `groups` lists GIDs 1000–59999 except users' own groups, plus the allowed system groups that exist, each with its members and whether the app created it. `limits` lists `allowed_groups` and the allowed shells that are installed. The browser offers only those groups and shells, and greys out allowed groups the machine doesn't have. |
+| Agent sandbox | `agent/packaging/pm-agent.service` | Adds `CAP_SETUID` and `CAP_SETGID`, for writing keys as the user. The unit must be reinstalled (`install.sh` does this) followed by `systemctl daemon-reload`. |
+| Browser | `components/UserDialog.tsx`, `GroupDialog.tsx`, `MachinePage.tsx`, `Activity.tsx` | The user dialog gains an *Access* section: administrator (sudo), groups, SSH keys with fingerprints and per-line errors, account expiry, and password expiry with its warning. The machine page gains *Groups managed here*: create (with an optional GID), delete, members and status. The users table shows sudo, groups, key counts (keys added by hand in brackets) and expiry. |
+| Tests | `agent/tests/test_users.py`, `test_sshkeys.py`, `test_document_seal.py`, `backend/tests/test_host_state.py`, `frontend/src/lib/sshkeys.test.ts`, `hostState.test.ts`, `agent/e2e/test_access_e2e.py` | Agent tests run the real `groupadd`, `gpasswd`, `chage` and `setpriv` in Ubuntu 22.04 and 24.04, including symlink attacks on `~/.ssh` and `authorized_keys`. Browser key parsing is checked against `ssh-keygen` output for every key type. The end-to-end test runs on both releases. A user gets sudo (used for real through `sudo -S`), an allowed group, and a group the app creates with a fixed GID. They log in with a managed key without any setup on the machine. A key and a group added by hand stay when the app's are removed. Once the expiry date has passed they can't log in at all, and they can again when it is cleared. The app's group is deleted once empty. The M2 end-to-end test still publishes `v: 1` documents, so those keep working. |
 
 ## 9. Decisions
 

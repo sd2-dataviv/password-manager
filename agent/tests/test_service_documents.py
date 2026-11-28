@@ -16,8 +16,9 @@ class FakeApplier:
     calls: list = []
     script: list = []
 
-    def __init__(self, config, managed, open_hash):
+    def __init__(self, config, managed, open_hash, *, managed_groups=None):
         self.managed = managed
+        self.group_results = []
 
     def apply(self, doc, on_progress=lambda: None):
         FakeApplier.calls.append(doc)
@@ -40,7 +41,7 @@ def agent(server, insecure_config, tmp_path):
         Config(allow_insecure_http=True, report_every_seconds=300),
         store,
         store.load_identity(),
-        collect=lambda: {"users": [{"name": "alice", "uid": 1000}, {"name": "dave", "uid": 1001}]},
+        collect=lambda **_: {"users": [{"name": "alice", "uid": 1000}, {"name": "dave", "uid": 1001}]},
         os_release=lambda: ("Ubuntu", "24.04"),
         wall_clock=lambda: clock["wall"],
         applier_factory=FakeApplier,
@@ -69,7 +70,7 @@ def test_verified_document_is_applied_and_reported(server, agent):
     assert [d.generation for d in FakeApplier.calls] == [1]
     report = last_report(server)
     assert report["applied_generation"] == 1
-    assert report["results"] == {"generation": 1, "users": [{"name": "alice", "status": "applied"}]}
+    assert report["results"] == {"generation": 1, "users": [{"name": "alice", "status": "applied"}], "groups": []}
     # Users the agent manages are flagged; others (dave) are not.
     assert {u["name"]: u["managed"] for u in report["inventory"]["users"]} == {"alice": True, "dave": False}
 
@@ -138,7 +139,7 @@ def test_state_survives_restart(server, agent, insecure_config):
         Config(allow_insecure_http=True),
         agent.store,
         agent.store.load_identity(),
-        collect=lambda: {"users": []},
+        collect=lambda **_: {"users": []},
         os_release=lambda: ("Ubuntu", "24.04"),
         applier_factory=FakeApplier,
     )

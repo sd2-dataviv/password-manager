@@ -3,12 +3,17 @@
 Nothing in a document is looked at before its signature has been verified against the admin key
 pinned at enrollment. Parsing is deliberately strict (exact types, no unknown or duplicate keys),
 so a document from a newer app version is rejected rather than half-applied.
+
+Version 1 (milestone 2) has users with name, gecos, shell, create_home, locked and password.
+Version 2 (milestone 3) adds managed groups and, per user, sudo, groups, SSH keys, account
+expiry and password aging. Both are accepted; version 1 means "none of the version 2 settings".
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import datetime
 import json
 import re
 import uuid
@@ -19,12 +24,18 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from . import sshkeys
+
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 # Full name only: no ":" (passwd field separator), "," (GECOS sub-fields) or control characters.
 GECOS_RE = re.compile(r"^[^:,\x00-\x1f\x7f]{0,128}$")
 SHELL_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,254}$")
 SEALED_RE = re.compile(r"^v1\.[A-Za-z0-9+/]+={0,2}\.[A-Za-z0-9+/]+={0,2}\.[A-Za-z0-9+/]+={0,2}$")
-MAX_DOCUMENT_BYTES = 500_000
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAX_DOCUMENT_BYTES = 1_000_000  # the server accepts at most 1 MB per request
+MAX_DAYS = 99_999
+GID_MIN, GID_MAX = 1000, 59999
+SUPPORTED_VERSIONS = (1, 2)
 
 
 class DocumentError(ValueError):
@@ -46,6 +57,22 @@ class User:
     create_home: bool
     locked: bool
     password: Password | None
+    sudo: bool = False
+    groups: tuple[str, ...] = ()  # supplementary groups besides sudo, sorted
+    ssh_keys: tuple[str, ...] = ()
+    expires: str | None = None  # YYYY-MM-DD
+    max_days: int | None = None
+    warn_days: int | None = None
+
+    @property
+    def all_groups(self) -> frozenset[str]:
+        return frozenset(self.groups) | ({"sudo"} if self.sudo else set())
+
+
+@dataclass(frozen=True)
+class Group:
+    name: str
+    gid: int | None
 
 
 @dataclass(frozen=True)
@@ -62,6 +89,7 @@ class Document:
     generation: int
     users: tuple[User, ...]
     deleted: tuple[Deleted, ...]
+    groups: tuple[Group, ...] = ()
 
 
 def state_message(document: str) -> bytes:
@@ -107,15 +135,38 @@ def _bool(value, where: str) -> bool:
     return value
 
 
-def _int(value, where: str) -> int:
-    if type(value) is not int or value < 1:
-        raise DocumentError(f"{where} must be a positive integer")
+def _int(value, where: str, low: int = 1, high: int | None = None) -> int:
+    if type(value) is not int or value < low or (high is not None and value > high):
+        raise DocumentError(f"{where} must be a whole number from {low}" + (f" to {high}" if high else ""))
     return value
+
+
+def _optional_int(value, where: str, low: int, high: int) -> int | None:
+    return None if value is None else _int(value, where, low, high)
 
 
 def _match(value, pattern: re.Pattern, where: str) -> str:
     if not isinstance(value, str) or not pattern.match(value):
         raise DocumentError(f"{where} is not valid")
+    return value
+
+
+def _list(value, where: str, limit: int) -> list:
+    if not isinstance(value, list):
+        raise DocumentError(f"{where} must be a list")
+    if len(value) > limit:
+        raise DocumentError(f"{where} has too many entries")
+    return value
+
+
+def _date(value, where: str) -> str | None:
+    if value is None:
+        return None
+    _match(value, DATE_RE, where)
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        raise DocumentError(f"{where} is not a valid date") from None
     return value
 
 
@@ -134,6 +185,48 @@ def _password(value, where: str) -> Password | None:
     )
 
 
+_V1_USER = {"name", "gecos", "shell", "create_home", "locked", "password"}
+_V2_USER = _V1_USER | {"sudo", "groups", "ssh_keys", "expires", "max_days", "warn_days"}
+
+
+def _user(raw, where: str, version: int) -> User:
+    obj = _object(raw, where, _V2_USER if version >= 2 else _V1_USER)
+    base = {
+        "name": _match(obj["name"], USERNAME_RE, f"{where}.name"),
+        "gecos": _match(obj["gecos"], GECOS_RE, f"{where}.gecos"),
+        "shell": _match(obj["shell"], SHELL_RE, f"{where}.shell"),
+        "create_home": _bool(obj["create_home"], f"{where}.create_home"),
+        "locked": _bool(obj["locked"], f"{where}.locked"),
+        "password": _password(obj["password"], f"{where}.password"),
+    }
+    if version < 2:
+        return User(**base)
+
+    groups = [_match(g, USERNAME_RE, f"{where}.groups") for g in _list(obj["groups"], f"{where}.groups", 64)]
+    if len(groups) != len(set(groups)):
+        raise DocumentError(f"{where}.groups lists a group twice")
+    if "sudo" in groups:
+        raise DocumentError(f"{where}.groups: use the sudo setting for sudo")
+    keys = []
+    for i, key in enumerate(_list(obj["ssh_keys"], f"{where}.ssh_keys", sshkeys.MAX_KEYS)):
+        if not isinstance(key, str):
+            raise DocumentError(f"{where}.ssh_keys[{i}] must be text")
+        keys.append(key)
+    try:
+        sshkeys.check_keys(tuple(keys))
+    except sshkeys.SshKeyError as exc:
+        raise DocumentError(f"{where}: {exc}") from None
+    return User(
+        **base,
+        sudo=_bool(obj["sudo"], f"{where}.sudo"),
+        groups=tuple(sorted(groups)),
+        ssh_keys=tuple(keys),
+        expires=_date(obj["expires"], f"{where}.expires"),
+        max_days=_optional_int(obj["max_days"], f"{where}.max_days", 1, MAX_DAYS),
+        warn_days=_optional_int(obj["warn_days"], f"{where}.warn_days", 0, MAX_DAYS),
+    )
+
+
 def parse(document: str, *, host_id: str) -> Document:
     """Parse an already signature-checked document and check it is meant for this machine."""
     if len(document.encode()) > MAX_DOCUMENT_BYTES:
@@ -144,31 +237,20 @@ def parse(document: str, *, host_id: str) -> Document:
         if isinstance(exc, DocumentError):
             raise
         raise DocumentError("document is not valid JSON") from exc
-    top = _object(data, "document", {"v", "host_id", "generation", "issued_at", "users", "deleted"})
-    if top["v"] != 1 or type(top["v"]) is not int:
+    if not isinstance(data, dict):
+        raise DocumentError("document must be an object")
+    version = data.get("v")
+    if type(version) is not int or version not in SUPPORTED_VERSIONS:
         raise DocumentError("unsupported document version (is this agent up to date?)")
+    keys = {"v", "host_id", "generation", "issued_at", "users", "deleted"} | ({"groups"} if version >= 2 else set())
+    top = _object(data, "document", keys)
     if top["host_id"] != host_id:
         raise DocumentError("document is for a different machine")
     generation = _int(top["generation"], "generation")
-    if not isinstance(top["users"], list) or not isinstance(top["deleted"], list):
-        raise DocumentError("users and deleted must be lists")
 
-    users = []
-    for i, raw in enumerate(top["users"]):
-        where = f"users[{i}]"
-        obj = _object(raw, where, {"name", "gecos", "shell", "create_home", "locked", "password"})
-        users.append(
-            User(
-                name=_match(obj["name"], USERNAME_RE, f"{where}.name"),
-                gecos=_match(obj["gecos"], GECOS_RE, f"{where}.gecos"),
-                shell=_match(obj["shell"], SHELL_RE, f"{where}.shell"),
-                create_home=_bool(obj["create_home"], f"{where}.create_home"),
-                locked=_bool(obj["locked"], f"{where}.locked"),
-                password=_password(obj["password"], f"{where}.password"),
-            )
-        )
+    users = [_user(raw, f"users[{i}]", version) for i, raw in enumerate(_list(top["users"], "users", 1000))]
     deleted = []
-    for i, raw in enumerate(top["deleted"]):
+    for i, raw in enumerate(_list(top["deleted"], "deleted", 1000)):
         where = f"deleted[{i}]"
         obj = _object(raw, where, {"name", "remove_home", "kill_sessions", "since"})
         deleted.append(
@@ -179,7 +261,23 @@ def parse(document: str, *, host_id: str) -> Document:
                 since=_int(obj["since"], f"{where}.since"),
             )
         )
+    groups = []
+    for i, raw in enumerate(_list(top.get("groups", []), "groups", 200)):
+        where = f"groups[{i}]"
+        obj = _object(raw, where, {"name", "gid"})
+        groups.append(
+            Group(
+                name=_match(obj["name"], USERNAME_RE, f"{where}.name"),
+                gid=_optional_int(obj["gid"], f"{where}.gid", GID_MIN, GID_MAX),
+            )
+        )
+
     names = [u.name for u in users] + [d.name for d in deleted]
     if len(names) != len(set(names)):
         raise DocumentError("each username may appear only once")
-    return Document(host_id=host_id, generation=generation, users=tuple(users), deleted=tuple(deleted))
+    group_names = [g.name for g in groups]
+    if len(group_names) != len(set(group_names)):
+        raise DocumentError("each group may appear only once")
+    return Document(
+        host_id=host_id, generation=generation, users=tuple(users), deleted=tuple(deleted), groups=tuple(groups)
+    )

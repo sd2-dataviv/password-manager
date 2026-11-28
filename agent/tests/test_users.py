@@ -2,6 +2,7 @@
 throwaway Ubuntu container). Checks the results in /etc/passwd, /etc/shadow and on disk."""
 
 import crypt  # deprecated in 3.12, still present on Ubuntu 22.04/24.04; only used to check hashes
+import datetime
 import os
 import subprocess
 import time
@@ -9,9 +10,9 @@ import uuid
 import warnings
 
 import pytest
-from conftest import doc_user, make_doc
+from conftest import doc_user, doc_user_v1, make_doc
 
-from pm_agent import document, seal
+from pm_agent import document, seal, sshkeys
 from pm_agent.config import Config
 from pm_agent.users import Applier
 
@@ -45,9 +46,26 @@ def sha512(password: str) -> str:
     return crypt.crypt(password, crypt.mksalt(crypt.METHOD_SHA512))
 
 
+def group_entry(name):
+    with open("/etc/group") as f:
+        for line in f:
+            parts = line.rstrip("\n").split(":")
+            if parts[0] == name:
+                return parts
+    return None
+
+
+def groups_of(user):
+    return set(subprocess.run(["id", "-nG", user], capture_output=True, text=True, check=True).stdout.split())
+
+
+def days(iso: str) -> str:
+    return str((datetime.date.fromisoformat(iso) - datetime.date(1970, 1, 1)).days)
+
+
 @pytest.fixture
 def names():
-    """Unique usernames, deleted afterwards whatever happens."""
+    """Unique user and group names, deleted afterwards whatever happens."""
     made = []
 
     def make():
@@ -58,6 +76,19 @@ def names():
     yield make
     for name in made:
         subprocess.run(["userdel", "--remove", name], capture_output=True)
+    for name in made:
+        subprocess.run(["groupdel", name], capture_output=True)
+
+
+@pytest.fixture(scope="module")
+def ssh_key_lines(tmp_path_factory):
+    """Three real ed25519 public keys."""
+    lines = []
+    for i in range(3):
+        path = tmp_path_factory.mktemp("keys") / f"k{i}"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"key{i}", "-f", path], check=True)
+        lines.append(path.with_suffix(".pub").read_text().strip())
+    return lines
 
 
 class Harness:
@@ -65,6 +96,7 @@ class Harness:
 
     def __init__(self, config=None):
         self.managed = {}
+        self.managed_groups = {}
         self.hashes = {}  # password id -> hash ("sealed" stand-in: sealing is tested separately)
         self.config = config or Config()
         self.generation = 0
@@ -79,11 +111,13 @@ class Harness:
             raise seal.SealError("password could not be decrypted")
         return self.hashes[pid]
 
-    def apply(self, users=(), deleted=()):
+    def apply(self, users=(), deleted=(), groups=(), *, version=2):
         self.generation += 1
-        doc = document.parse(make_doc(HOST, self.generation, users, deleted), host_id=HOST)
-        applier = Applier(self.config, self.managed, self._open)
-        return {r["name"]: r for r in applier.apply(doc)}
+        doc = document.parse(make_doc(HOST, self.generation, users, deleted, groups, version=version), host_id=HOST)
+        applier = Applier(self.config, self.managed, self._open, managed_groups=self.managed_groups)
+        results = {r["name"]: r for r in applier.apply(doc)}
+        self.group_results = {r["name"]: r for r in applier.group_results}
+        return results
 
 
 def test_fr4_create_user(names):
@@ -315,3 +349,161 @@ def test_failure_part_way_is_retried_from_there(names):
     results = h.apply([doc_user(alice, password=pw)])
     assert results[alice]["status"] == "applied"
     assert crypt.crypt("Retry-password-123", shadow(alice)[1]) == shadow(alice)[1]
+
+
+def test_version_1_record_then_version_2_unlock(names):
+    """A user created and locked by agent 0.2 (no expiry recorded) is unlocked correctly by 0.3."""
+    h = Harness()
+    alice = names()
+    pw = h.password("Old-version-pass-1")
+    h.apply([doc_user_v1(alice, password=pw, locked=True)], version=1)
+    h.managed[alice].pop("expiredate", None)  # as agent 0.2 left it
+    h.apply([doc_user(alice, password=pw, locked=False)])
+    entry = shadow(alice)
+    assert not entry[1].startswith("!") and entry[7] == ""
+
+
+# --- Milestone 3: access -------------------------------------------------------------------
+
+
+def test_fr7_grant_and_revoke_sudo(names):
+    h = Harness()
+    alice = names()
+    h.apply([doc_user(alice, sudo=True)])
+    assert "sudo" in groups_of(alice)
+    results = h.apply([doc_user(alice, sudo=False)])
+    assert results[alice]["status"] == "applied" and "sudo" not in groups_of(alice)
+
+
+def test_fr8_only_changed_memberships_are_touched(names):
+    h = Harness()
+    alice = names()
+    h.apply([doc_user(alice, groups=["users"])])
+    subprocess.run(["gpasswd", "--add", alice, "video"], check=True, capture_output=True)  # added by hand
+    h.apply([doc_user(alice, groups=["adm"])])
+    assert {"adm", "video"} <= groups_of(alice) and "users" not in groups_of(alice)
+    assert h.apply([doc_user(alice, groups=["adm"])]) == {}  # nothing changed
+
+
+def test_fr8_fr20_groups_must_be_allowed_and_exist(names):
+    a, b = names(), names()
+    h = Harness(Config(allowed_groups=("sudo", "users", "docker")))
+    results = h.apply([doc_user(a, groups=["video"]), doc_user(b, groups=["docker"])])
+    assert "not allowed" in results[a]["error"]
+    assert "does not exist" in results[b]["error"]  # no docker installed in the test image
+    assert passwd(a) is None and passwd(b) is None  # checked before anything was created
+
+    h = Harness(Config(allowed_groups=("users",)))
+    results = h.apply([doc_user(a, sudo=True)])
+    assert "sudo is not allowed" in results[a]["error"]
+
+
+def test_fr9_managed_groups_are_created_used_and_deleted(names):
+    h = Harness()
+    alice, deploy = names(), names()
+    h.apply([doc_user(alice, groups=[deploy])], groups=[deploy])
+    assert h.group_results[deploy]["status"] == "applied"
+    gid = int(group_entry(deploy)[2])
+    assert 1000 <= gid <= 59999 and h.managed_groups[deploy] == {"gid": gid}
+    assert deploy in groups_of(alice)
+
+    # The group goes after its members have been taken out of it.
+    h.apply([doc_user(alice)])
+    assert group_entry(deploy) is None and deploy not in h.managed_groups
+    assert deploy not in groups_of(alice)
+
+
+def test_fr9_existing_and_system_groups_are_never_taken_over(names):
+    team = names()
+    subprocess.run(["groupadd", team], check=True)
+    h = Harness()
+    h.apply([], groups=[team, "sudo"])
+    assert "already exists" in h.group_results[team]["error"]
+    assert "system group" in h.group_results["sudo"]["error"]
+    assert h.managed_groups == {}
+
+
+def test_fr9_a_primary_group_is_not_deleted(names):
+    h = Harness()
+    team, bob = names(), names()
+    h.apply([], groups=[team])
+    subprocess.run(["useradd", "-g", team, bob], check=True)
+    h.apply([])
+    assert "primary group" in h.group_results[team]["error"]
+    assert group_entry(team) is not None and team in h.managed_groups
+
+
+def authorized_keys(user):
+    with open(f"/home/{user}/.ssh/authorized_keys") as f:
+        return f.read()
+
+
+def test_fr10_keys_are_managed_between_markers(names, ssh_key_lines):
+    h = Harness()
+    alice = names()
+    k1, k2, own = ssh_key_lines
+    h.apply([doc_user(alice, ssh_keys=[k1])])
+    st = os.stat(f"/home/{alice}/.ssh/authorized_keys")
+    assert (st.st_mode & 0o777, st.st_uid) == (0o600, int(passwd(alice)[2]))
+    assert os.stat(f"/home/{alice}/.ssh").st_mode & 0o777 == 0o700
+    assert authorized_keys(alice) == f"{sshkeys.BEGIN}\n{k1}\n{sshkeys.END}\n"
+
+    # The user's own key, added by hand, survives every change.
+    with open(f"/home/{alice}/.ssh/authorized_keys", "a") as f:
+        f.write(f"{own}\n")
+    h.apply([doc_user(alice, ssh_keys=[k1, k2])])
+    assert authorized_keys(alice) == f"{own}\n{sshkeys.BEGIN}\n{k1}\n{k2}\n{sshkeys.END}\n"
+    h.apply([doc_user(alice, ssh_keys=[])])
+    assert authorized_keys(alice) == f"{own}\n"
+
+
+def test_fr10_symlinks_in_the_home_directory_are_not_followed(names, ssh_key_lines):
+    """The user owns their home, so they could point ~/.ssh files at /etc/shadow."""
+    h = Harness()
+    alice = names()
+    h.apply([doc_user(alice)])
+    with open("/etc/shadow") as f:
+        before = f.read()
+    uid = int(passwd(alice)[2])
+    os.makedirs(f"/home/{alice}/.ssh", mode=0o700)
+    os.chown(f"/home/{alice}/.ssh", uid, uid)
+    os.symlink("/etc/shadow", f"/home/{alice}/.ssh/authorized_keys")
+    os.lchown(f"/home/{alice}/.ssh/authorized_keys", uid, uid)
+    results = h.apply([doc_user(alice, ssh_keys=[ssh_key_lines[0]])])
+    assert results[alice]["status"] == "failed" and "symlink" in results[alice]["error"]
+
+    os.remove(f"/home/{alice}/.ssh/authorized_keys")
+    os.rmdir(f"/home/{alice}/.ssh")
+    os.symlink("/root", f"/home/{alice}/.ssh")
+    os.lchown(f"/home/{alice}/.ssh", uid, uid)
+    results = h.apply([doc_user(alice, ssh_keys=[ssh_key_lines[0]])])
+    assert results[alice]["status"] == "failed"
+    with open("/etc/shadow") as f:
+        assert f.read() == before
+    assert not os.path.exists("/root/authorized_keys")
+
+
+def test_fr10_keys_need_a_home_directory(names, ssh_key_lines):
+    h = Harness()
+    alice = names()
+    results = h.apply([doc_user(alice, create_home=False, ssh_keys=[ssh_key_lines[0]])])
+    assert results[alice]["status"] == "failed" and "no home directory" in results[alice]["error"]
+    assert passwd(alice) is not None  # the user itself was created; keys are retried later
+
+
+def test_fr11_expiry_and_password_aging(names):
+    h = Harness()
+    alice = names()
+    h.apply([doc_user(alice, expires="2030-01-31", max_days=90, warn_days=14)])
+    entry = shadow(alice)
+    assert entry[7] == days("2030-01-31") and entry[4] == "90" and entry[5] == "14"
+
+    # Locking expires the account now; unlocking brings the chosen date back (not "never").
+    h.apply([doc_user(alice, expires="2030-01-31", max_days=90, warn_days=14, locked=True)])
+    assert shadow(alice)[7] == "0"
+    h.apply([doc_user(alice, expires="2030-01-31", max_days=90, warn_days=14)])
+    assert shadow(alice)[7] == days("2030-01-31")
+
+    h.apply([doc_user(alice)])
+    entry = shadow(alice)
+    assert entry[7] == "" and entry[4] in ("", "-1") and entry[5] == "7"

@@ -21,18 +21,32 @@ export function describeEvent(e: AuditEvent): string {
       return `${machine} confirmed`;
     case 'host.removed':
       return `${machine} removed`;
-    case 'user.created':
-      return `User ${e.target} created on ${machine}${e.details.locked ? ' (locked)' : ''}`;
+    case 'user.created': {
+      const notes = [];
+      if (e.details.sudo) notes.push('sudo');
+      if (Array.isArray(e.details.groups) && e.details.groups.length) notes.push(e.details.groups.map(str).join(', '));
+      if (Array.isArray(e.details.ssh_keys) && e.details.ssh_keys.length) {
+        notes.push(`${e.details.ssh_keys.length} SSH key${e.details.ssh_keys.length === 1 ? '' : 's'}`);
+      }
+      if (e.details.locked) notes.push('locked');
+      return `User ${e.target} created on ${machine}${notes.length ? ` (${notes.join('; ')})` : ''}`;
+    }
     case 'user.updated': {
       const changes = Array.isArray(e.details.changes) ? e.details.changes.map(str).filter(Boolean) : [];
       return `User ${e.target} on ${machine}: ${changes.join(', ') || 'updated'}`;
     }
     case 'user.deleted':
       return `User ${e.target} deleted from ${machine}${e.details.remove_home ? ' with their home directory' : ''}`;
+    case 'group.created':
+      return `Group ${e.target} created on ${machine}`;
+    case 'group.deleted':
+      return `Group ${e.target} deleted from ${machine}`;
     case 'changes.applied': {
       if (e.details.error) return `${machine} refused changes: ${str(e.details.error)}`;
-      const failed = Object.keys((e.details.failed as Record<string, unknown> | null) ?? {});
-      const applied = Array.isArray(e.details.applied) ? e.details.applied.map(str) : [];
+      const names = (value: unknown) => Object.keys((value as Record<string, unknown> | null) ?? {});
+      const list = (value: unknown) => (Array.isArray(value) ? value.map(str) : []);
+      const failed = [...names(e.details.failed), ...names(e.details.groups_failed).map((g) => `group ${g}`)];
+      const applied = [...list(e.details.applied), ...list(e.details.groups_applied).map((g) => `group ${g}`)];
       const parts = [];
       if (applied.length) parts.push(`applied changes to ${applied.join(', ')}`);
       if (failed.length) parts.push(`failed for ${failed.join(', ')}`);

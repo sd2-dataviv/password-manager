@@ -1342,3 +1342,87 @@ code {
     padding: 0 8px;
   }
 }
+
+/* ---------- User dialog: access (milestone 3) ---------- */
+
+.form-section {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 14px 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+
+.form-section legend {
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip-toggle .chip-unavailable {
+  border-style: dashed;
+  opacity: 0.6;
+}
+
+.chip-toggle input:disabled + span {
+  cursor: not-allowed;
+}
+
+.key-input {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.key-list,
+.key-errors {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+}
+
+.key-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.key-errors li {
+  color: var(--danger);
+}
+
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+@media (max-width: 560px) {
+  .field-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.group-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}

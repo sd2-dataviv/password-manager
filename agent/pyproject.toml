@@ -1,6 +1,6 @@
 [project]
 name = "pm-agent"
-version = "0.2.0"
+version = "0.3.0"
 description = "Password manager agent: manages local users on Ubuntu machines"
 requires-python = ">=3.10"
 

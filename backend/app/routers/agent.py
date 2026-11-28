@@ -162,18 +162,23 @@ def get_state(host: CurrentHost, db: DbSession, request: Request) -> Response | 
 def _audit_results(db: DbSession, host: Host, results: dict, request: Request) -> None:
     failed = {u["name"]: u.get("error") for u in results["users"] if u["status"] == "failed"}
     applied = sorted(u["name"] for u in results["users"] if u["status"] == "applied")
+    groups = results.get("groups") or []
+    groups_failed = {g["name"]: g.get("error") for g in groups if g["status"] == "failed"}
+    groups_applied = sorted(g["name"] for g in groups if g["status"] == "applied")
     audit.record(
         db,
         user_id=host.user_id,
         actor="agent",
         action="changes.applied",
         host=host,
-        outcome="failure" if failed or results.get("error") else "success",
+        outcome="failure" if failed or groups_failed or results.get("error") else "success",
         details={
             "generation": results["generation"],
             "error": results.get("error"),
             "applied": applied,
             "failed": failed,
+            "groups_applied": groups_applied,
+            "groups_failed": groups_failed,
         },
         request=request,
     )

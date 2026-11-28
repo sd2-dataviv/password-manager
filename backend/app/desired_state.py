@@ -6,6 +6,9 @@ sign) and validates the structure so the audit log can say what changed. It neve
 hashes in the clear: they are sealed to each machine's key.
 """
 
+import base64
+import binascii
+import hashlib
 import json
 from typing import Any
 
@@ -36,6 +39,25 @@ def parse_document(document: str) -> DesiredState:
         raise InvalidDocument(f"Invalid document at {where or 'top level'}: {first['msg']}") from exc
 
 
+def key_fingerprint(line: str) -> str:
+    """SHA256 fingerprint of an authorized_keys line, as `ssh-keygen -l` shows it."""
+    try:
+        blob = base64.b64decode(line.split(" ")[1], validate=True)
+    except (binascii.Error, IndexError, ValueError):
+        return "(invalid key)"
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def _key_label(line: str) -> str:
+    parts = line.split(" ", 2)
+    comment = f" ({parts[2]})" if len(parts) > 2 and parts[2] else ""
+    return f"{key_fingerprint(line)}{comment}"
+
+
+def _days(value: int | None) -> str:
+    return "never" if value is None else f"{value} days"
+
+
 def _user_changes(old: DocUser, new: DocUser) -> list[str]:
     changes = []
     if old.gecos != new.gecos:
@@ -50,6 +72,19 @@ def _user_changes(old: DocUser, new: DocUser) -> list[str]:
         changes.append("password no longer managed")  # the machine keeps the last one set
     elif old_pw != new_pw:
         changes.append("password changed" + (", must change at next login" if new.password.force_change else ""))
+    if old.sudo != new.sudo:
+        changes.append("sudo granted" if new.sudo else "sudo removed")
+    changes += [f"added to {g}" for g in sorted(set(new.groups) - set(old.groups))]
+    changes += [f"removed from {g}" for g in sorted(set(old.groups) - set(new.groups))]
+    old_keys, new_keys = {key_fingerprint(k): k for k in old.ssh_keys}, {key_fingerprint(k): k for k in new.ssh_keys}
+    changes += [f"SSH key added: {_key_label(new_keys[fp])}" for fp in sorted(new_keys.keys() - old_keys.keys())]
+    changes += [f"SSH key removed: {_key_label(old_keys[fp])}" for fp in sorted(old_keys.keys() - new_keys.keys())]
+    if old.expires != new.expires:
+        changes.append(f"account expires: {old.expires or 'never'} → {new.expires or 'never'}")
+    if old.max_days != new.max_days:
+        changes.append(f"password expires after: {_days(old.max_days)} → {_days(new.max_days)}")
+    if old.warn_days != new.warn_days:
+        changes.append(f"password expiry warning: {_days(old.warn_days)} → {_days(new.warn_days)}")
     return changes
 
 
@@ -74,6 +109,11 @@ def describe_changes(old: DesiredState | None, new: DesiredState) -> list[tuple[
                         "locked": user.locked,
                         "password_set": user.password is not None,
                         "force_change": bool(user.password and user.password.force_change),
+                        "sudo": user.sudo,
+                        "groups": user.groups,
+                        "ssh_keys": [_key_label(k) for k in user.ssh_keys],
+                        "expires": user.expires.isoformat() if user.expires else None,
+                        "max_days": user.max_days,
                     },
                 )
             )
@@ -93,4 +133,10 @@ def describe_changes(old: DesiredState | None, new: DesiredState) -> list[tuple[
                 },
             )
         )
-    return sorted(events, key=lambda e: e[1])
+    old_groups = {g.name for g in old.groups} if old else set()
+    new_groups = {g.name: g for g in new.groups}
+    for name in sorted(new_groups.keys() - old_groups):
+        events.append(("group.created", name, {"generation": new.generation, "gid": new_groups[name].gid}))
+    for name in sorted(old_groups - new_groups.keys()):
+        events.append(("group.deleted", name, {"generation": new.generation}))
+    return sorted(events, key=lambda e: (e[0].startswith("group."), e[1]))

@@ -30,17 +30,39 @@ def user(name="alice", **overrides) -> dict:
     }
 
 
-def document(host_id: str, generation: int, users=(), deleted=()) -> str:
-    return json.dumps(
-        {
-            "v": 1,
-            "host_id": host_id,
-            "generation": generation,
-            "issued_at": "2026-11-28T12:00:00Z",
-            "users": list(users),
-            "deleted": list(deleted),
+def document(host_id: str, generation: int, users=(), deleted=(), groups=None) -> str:
+    """Version 1 unless `groups` is given (then version 2)."""
+    doc = {
+        "v": 1 if groups is None else 2,
+        "host_id": host_id,
+        "generation": generation,
+        "issued_at": "2026-11-28T12:00:00Z",
+        "users": list(users),
+        "deleted": list(deleted),
+    }
+    if groups is not None:
+        doc["groups"] = list(groups)
+    return json.dumps(doc, separators=(",", ":"))
+
+
+ED25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@laptop"
+ED25519_FP = "SHA256:" + base64.b64encode(
+    __import__("hashlib").sha256(base64.b64decode(ED25519.split()[1])).digest()
+).decode().rstrip("=")
+
+
+def user_v2(name="alice", **overrides) -> dict:
+    return user(
+        name,
+        **{
+            "sudo": False,
+            "groups": [],
+            "ssh_keys": [],
+            "expires": None,
+            "max_days": None,
+            "warn_days": None,
+            **overrides,
         },
-        separators=(",", ":"),
     )
 
 
@@ -48,8 +70,10 @@ class Publisher:
     def __init__(self, client, admin: Admin, host_id: str):
         self.client, self.admin, self.host_id = client, admin, host_id
 
-    def put(self, generation: int, users=(), deleted=(), *, key=None, doc: str | None = None, host_id=None):
-        doc = doc if doc is not None else document(host_id or self.host_id, generation, users, deleted)
+    def put(
+        self, generation: int, users=(), deleted=(), *, groups=None, key=None, doc: str | None = None, host_id=None
+    ):
+        doc = doc if doc is not None else document(host_id or self.host_id, generation, users, deleted, groups)
         sig = sign_like_browser(key or self.admin.signing_key, state_message(doc))
         return self.client.put(
             f"/api/hosts/{self.host_id}/state",
@@ -278,3 +302,102 @@ def test_removing_machine_removes_its_states(client, trusted):
     pub.put(1, [user()])
     assert client.delete(f"/api/hosts/{agent.host_id}", headers=admin.headers).status_code == 204
     assert client.get(f"/api/hosts/{agent.host_id}/state", headers=admin.headers).status_code == 404
+
+
+# --- Version 2: access (milestone 3) -------------------------------------------------------
+
+
+def test_version_2_documents_with_access_settings(client, trusted):
+    admin, _, pub = trusted
+    alice = user_v2(sudo=True, groups=["docker", "deploy"], ssh_keys=[ED25519], expires="2027-06-30", max_days=90)
+    resp = pub.put(1, [alice], groups=[{"name": "deploy", "gid": None}])
+    assert resp.status_code == 201, resp.text
+    events = client.get("/api/audit", headers=admin.headers).json()
+    created = next(e for e in events if e["action"] == "user.created")
+    assert created["details"]["sudo"] is True and created["details"]["groups"] == ["docker", "deploy"]
+    assert created["details"]["ssh_keys"] == [f"{ED25519_FP} (alice@laptop)"]
+    assert created["details"]["expires"] == "2027-06-30"
+    assert ("group.created", "deploy") in [(e["action"], e["target"]) for e in events]
+
+
+def test_version_2_changes_are_described(client, trusted):
+    admin, _, pub = trusted
+    alice = user_v2(groups=["users"], ssh_keys=[ED25519], max_days=90)
+    pub.put(1, [alice], groups=[{"name": "deploy", "gid": None}])
+    changed = {**alice, "sudo": True, "groups": ["adm"], "ssh_keys": [], "expires": "2027-01-31", "max_days": None}
+    assert pub.put(2, [changed], groups=[]).status_code == 201
+    events = client.get("/api/audit", headers=admin.headers).json()
+    updated = next(e for e in events if e["action"] == "user.updated")
+    assert updated["details"]["changes"] == [
+        "sudo granted",
+        "added to adm",
+        "removed from users",
+        f"SSH key removed: {ED25519_FP} (alice@laptop)",
+        "account expires: never → 2027-01-31",
+        "password expires after: 90 days → never",
+    ]
+    assert ("group.deleted", "deploy") in [(e["action"], e["target"]) for e in events]
+    assert "AAAAC3Nza" not in json.dumps(events)  # keys are identified by fingerprint
+
+
+def test_version_1_document_followed_by_version_2(client, trusted):
+    _, _, pub = trusted
+    assert pub.put(1, [user()]).status_code == 201
+    assert pub.put(2, [user_v2()], groups=[]).status_code == 201
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"groups": ["sudo"]},
+        {"groups": ["users", "users"]},
+        {"groups": ["Users"]},
+        {"ssh_keys": [f'command="sh" {ED25519}']},
+        {"ssh_keys": ["ssh-dss AAAAB3NzaC1kc3M="]},
+        {"ssh_keys": [ED25519, ED25519.replace("alice@laptop", "again")]},
+        {"ssh_keys": [ED25519 + "\nssh-ed25519 AAAA"]},
+        {"expires": "2027-02-30"},
+        {"max_days": 0},
+        {"warn_days": -1},
+    ],
+)
+def test_version_2_fields_are_validated(client, trusted, bad):
+    _, _, pub = trusted
+    assert pub.put(1, [user_v2(**bad)], groups=[]).status_code == 422
+
+
+def test_version_2_groups_are_validated(client, trusted):
+    _, _, pub = trusted
+    for groups in ([{"name": "deploy", "gid": None}] * 2, [{"name": "deploy", "gid": 999}], [{"name": "Deploy"}]):
+        assert pub.put(1, [], groups=groups).status_code == 422
+    # Version 1 documents can't carry version 2 fields.
+    doc = document(pub.host_id, 1, [user_v2()])
+    assert pub.put(1, doc=doc).status_code == 422
+
+
+def test_group_results_and_limits_are_stored(client, trusted):
+    admin, agent, pub = trusted
+    pub.put(1, [user_v2(groups=["deploy"])], groups=[{"name": "deploy", "gid": None}])
+    body = {
+        "agent_version": "0.3.0",
+        "os_name": "Ubuntu",
+        "os_version": "24.04",
+        "applied_generation": 1,
+        "inventory": {
+            "users": [{**ALICE, "managed": True}],
+            "groups": [{"name": "deploy", "gid": 1001, "members": ["alice"], "managed": True}],
+            "limits": {"groups": ["sudo", "users"], "shells": ["/bin/bash"]},
+        },
+        "results": {
+            "generation": 1,
+            "users": [{"name": "alice", "status": "applied"}],
+            "groups": [{"name": "deploy", "status": "failed", "error": "groupadd: boom"}],
+        },
+    }
+    assert agent.client.post("/api/agent/report", json=body, headers=agent.headers).status_code == 204
+    report = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()["report"]
+    assert report["inventory"]["limits"] == {"groups": ["sudo", "users"], "shells": ["/bin/bash"]}
+    assert report["inventory"]["groups"][0]["members"] == ["alice"]
+    assert report["results"]["groups"][0]["error"] == "groupadd: boom"
+    [event] = [e for e in client.get("/api/audit", headers=admin.headers).json() if e["action"] == "changes.applied"]
+    assert event["outcome"] == "failure" and event["details"]["groups_failed"] == {"deploy": "groupadd: boom"}

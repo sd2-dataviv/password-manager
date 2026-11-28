@@ -24,6 +24,24 @@ export interface DocUser {
   create_home: boolean;
   locked: boolean;
   password: DocPassword | null;
+  /** Member of the sudo group (FR-7). */
+  sudo: boolean;
+  /** Other groups, from the machine's allow-list or the app's own groups (FR-8). */
+  groups: string[];
+  /** authorized_keys lines (FR-10). */
+  ssh_keys: string[];
+  /** Account expiry date, YYYY-MM-DD (FR-11). */
+  expires: string | null;
+  /** Days before the password must be changed; null for never. */
+  max_days: number | null;
+  /** Days of warning before that; null for the system default (7). */
+  warn_days: number | null;
+}
+
+/** A group the app creates on the machine (FR-9). */
+export interface DocGroup {
+  name: string;
+  gid: number | null;
 }
 
 /** A deleted user, kept in the document until the machine has removed them. */
@@ -35,13 +53,34 @@ export interface DocDeleted {
 }
 
 export interface DesiredState {
-  v: 1;
+  v: 2;
   host_id: string;
   generation: number;
   issued_at: string;
+  groups: DocGroup[];
   users: DocUser[];
   deleted: DocDeleted[];
 }
+
+/** Agents older than this can't apply version 2 documents. */
+export const MIN_AGENT_VERSION = '0.3.0';
+
+export function agentIsOutdated(version: string): boolean {
+  const parts = (v: string) => v.split('.').map((n) => parseInt(n, 10) || 0);
+  const [a, b] = [parts(version), parts(MIN_AGENT_VERSION)];
+  for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== b[i]) return (a[i] ?? 0) < b[i];
+  return false;
+}
+
+/** Settings for a user that has none of the access settings yet. */
+export const NO_ACCESS = {
+  sudo: false,
+  groups: [] as string[],
+  ssh_keys: [] as string[],
+  expires: null,
+  max_days: null,
+  warn_days: null,
+} satisfies Partial<DocUser>;
 
 // The same rules as backend/app/fleet_schemas.py and agent/pm_agent/document.py.
 export const USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
@@ -71,7 +110,13 @@ export class StateTamperedError extends Error {
 }
 
 export function emptyState(hostId: string): DesiredState {
-  return { v: 1, host_id: hostId, generation: 0, issued_at: '', users: [], deleted: [] };
+  return { v: 2, host_id: hostId, generation: 0, issued_at: '', groups: [], users: [], deleted: [] };
+}
+
+/** Version 1 documents (milestone 2) are read as version 2 with no access settings. */
+function upgrade(doc: DesiredState | (Omit<DesiredState, 'v' | 'groups'> & { v: 1 })): DesiredState {
+  if (doc.v === 2) return doc;
+  return { ...doc, v: 2, groups: [], users: doc.users.map((u) => ({ ...NO_ACCESS, ...u })) };
 }
 
 type StateApi = Pick<VaultApi, 'getHostState' | 'putHostState'>;
@@ -94,12 +139,17 @@ export async function loadDesiredState(api: StateApi, hostId: string, key: Admin
   } catch {
     throw new StateTamperedError();
   }
-  if (doc.v !== 1 || doc.host_id !== hostId || doc.generation !== record.generation) throw new StateTamperedError();
-  return doc;
+  if (![1, 2].includes(doc.v) || doc.host_id !== hostId || doc.generation !== record.generation) {
+    throw new StateTamperedError();
+  }
+  return upgrade(doc);
 }
 
 export type Change =
-  { kind: 'put'; user: DocUser } | { kind: 'delete'; name: string; removeHome: boolean; killSessions: boolean };
+  | { kind: 'put'; user: DocUser }
+  | { kind: 'delete'; name: string; removeHome: boolean; killSessions: boolean }
+  | { kind: 'putGroup'; group: DocGroup }
+  | { kind: 'deleteGroup'; name: string };
 
 /**
  * The next generation with `change` applied. Deleted users stay listed until the machine has
@@ -110,9 +160,18 @@ export function nextState(current: DesiredState, change: Change, report: HostRep
   const applied = report?.applied_generation ?? 0;
   const stillThere = new Set(report?.inventory.users.filter((u) => u.managed).map((u) => u.name) ?? []);
   let users = current.users;
+  let groups = current.groups;
   let deleted = current.deleted.filter((d) => applied < d.since || stillThere.has(d.name));
 
-  if (change.kind === 'put') {
+  if (change.kind === 'putGroup') {
+    groups = [...groups.filter((g) => g.name !== change.group.name), change.group];
+  } else if (change.kind === 'deleteGroup') {
+    groups = groups.filter((g) => g.name !== change.name);
+    // Nobody can be in a group that is going away.
+    users = users.map((u) =>
+      u.groups.includes(change.name) ? { ...u, groups: u.groups.filter((g) => g !== change.name) } : u,
+    );
+  } else if (change.kind === 'put') {
     const exists = users.some((u) => u.name === change.user.name);
     users = exists ? users.map((u) => (u.name === change.user.name ? change.user : u)) : [...users, change.user];
     deleted = deleted.filter((d) => d.name !== change.user.name);
@@ -124,10 +183,11 @@ export function nextState(current: DesiredState, change: Change, report: HostRep
     ];
   }
   return {
-    v: 1,
+    v: 2,
     host_id: current.host_id,
     generation,
     issued_at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+    groups,
     users,
     deleted,
   };
@@ -165,6 +225,22 @@ export async function sealNewPassword(
   return { id, sealed_hash: sealed, force_change: forceChange };
 }
 
+/** Problems with a new group name, or null. */
+export function groupNameProblem(name: string, current: DesiredState, report: HostReport | null): string | null {
+  if (!name) return 'Enter a group name.';
+  if (!USERNAME_RE.test(name)) {
+    return 'Use lowercase letters, digits, "-" and "_" (up to 32), starting with a letter or "_".';
+  }
+  if (current.groups.some((g) => g.name === name)) return `${name} is already managed on this machine.`;
+  if (RESERVED_USERNAMES.has(name) || report?.inventory.limits?.groups.includes(name)) {
+    return `${name} is a system group.`;
+  }
+  if (report?.inventory.groups?.some((g) => g.name === name) || report?.inventory.users.some((u) => u.name === name)) {
+    return `A group or user named ${name} already exists on the machine.`;
+  }
+  return null;
+}
+
 /** Problems with a new username, or null. */
 export function usernameProblem(name: string, current: DesiredState, report: HostReport | null): string | null {
   if (!name) return 'Enter a username.';
@@ -200,6 +276,22 @@ export function syncState(name: string, desired: DesiredState, detail: HostDetai
   if (report.applied_generation < desired.generation) return { state: 'pending' };
   if (failure) return { state: 'failed', error: failure.error || 'Failed' };
   const local = report.inventory.users.find((u) => u.name === name);
+  if (!local) return { state: 'missing' };
+  if (!local.managed) return { state: 'unconfirmed' };
+  return { state: 'synced' };
+}
+
+/** Where a managed group stands on the machine. */
+export function groupSyncState(name: string, desired: DesiredState, detail: HostDetail): SyncState {
+  const report = detail.report;
+  if (!report || report.applied_generation < desired.generation) return { state: 'pending' };
+  const results = report.results;
+  const failure =
+    results && !results.error && results.generation === report.applied_generation
+      ? results.groups?.find((r) => r.name === name && r.status === 'failed')
+      : undefined;
+  if (failure) return { state: 'failed', error: failure.error || 'Failed' };
+  const local = report.inventory.groups?.find((g) => g.name === name);
   if (!local) return { state: 'missing' };
   if (!local.managed) return { state: 'unconfirmed' };
   return { state: 'synced' };

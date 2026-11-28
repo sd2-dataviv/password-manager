@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from . import __version__, document, inventory, keys, seal
+from . import __version__, document, inventory, keys, seal, users
 from .config import Config
 from .http import ApiClient, ApiError, Unauthorized
 from .storage import Identity, Store
@@ -33,7 +33,7 @@ class Agent:
         identity: Identity,
         *,
         client: ApiClient | None = None,
-        collect: Callable[[], dict] = inventory.collect,
+        collect: Callable[..., dict] = inventory.collect,
         os_release: Callable[[], tuple[str, str]] = inventory.os_release,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -115,11 +115,13 @@ class Agent:
 
     def _apply(self, state: dict, doc: document.Document) -> None:
         managed = state.setdefault("managed", {})
-        applier = self.applier_factory(self.config, managed, self._open_hash)
+        managed_groups = state.setdefault("managed_groups", {})
+        applier = self.applier_factory(self.config, managed, self._open_hash, managed_groups=managed_groups)
         results = applier.apply(doc, on_progress=lambda: self.store.save_state(state))
-        failed = [r for r in results if r["status"] == "failed"]
+        group_results = getattr(applier, "group_results", [])
+        failed = [r for r in [*results, *group_results] if r["status"] == "failed"]
         state["applied_generation"] = doc.generation
-        state["results"] = {"generation": doc.generation, "users": results}
+        state["results"] = {"generation": doc.generation, "users": results, "groups": group_results}
         state["retry_at"] = self.wall_clock() + self.config.report_every_seconds if failed else None
         state.pop("rejected", None)
         self.store.save_state(state)
@@ -142,9 +144,18 @@ class Agent:
 
         state = self.store.load_state()
         managed = state.get("managed", {})
-        inv = self.collect()
+        managed_groups = state.get("managed_groups", {})
+        inv = self.collect(extra_groups=self.config.allowed_groups)
         for u in inv["users"]:
             u["managed"] = u["name"] in managed and managed[u["name"]].get("uid") == u["uid"]
+        for g in inv.get("groups", []):
+            g["managed"] = g["name"] in managed_groups and managed_groups[g["name"]].get("gid") == g["gid"]
+        # What this machine's agent.conf allows, so the app only offers what can be applied.
+        installed = users.read_shells()
+        inv["limits"] = {
+            "groups": list(self.config.allowed_groups),
+            "shells": [s for s in self.config.allowed_shells if s in installed],
+        }
         os_name, os_version = self.os_release()
         report = {
             "agent_version": __version__,

@@ -5,7 +5,7 @@ ARG UBUNTU=24.04
 FROM ubuntu:${UBUNTU}
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-       python3 python3-cryptography python3-pytest passwd procps openssh-client openssh-server sshpass \
+       python3 python3-cryptography python3-pytest passwd procps openssh-client openssh-server sshpass sudo \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . /src

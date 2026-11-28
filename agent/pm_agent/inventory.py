@@ -86,7 +86,9 @@ def count_authorized_keys(home: str, uid: int) -> int | None:
     return sum(1 for line in lines if line and not line.startswith("#"))
 
 
-def collect(root: str = "/") -> dict:
+def collect(root: str = "/", *, extra_groups: tuple[str, ...] = ()) -> dict:
+    """Human users, plus the groups the app may use: those with a GID in the human range and the
+    `extra_groups` the local config allows (such as sudo or docker)."""
     passwd = _read_colon_file(_path(root, "/etc/passwd"), 7)
     group_rows = _read_colon_file(_path(root, "/etc/group"), 4)
     try:
@@ -141,7 +143,29 @@ def collect(root: str = "/") -> dict:
             }
         )
     users.sort(key=lambda u: (u["uid"], u["name"]))
-    return {"users": users}
+
+    primary: dict[int, set[str]] = {}
+    for row in passwd:
+        gid = _int(row[3])
+        if gid is not None:
+            primary.setdefault(gid, set()).add(row[0])
+    groups = []
+    seen_groups = set()
+    for name, _pw, gid_s, member_s in (row[:4] for row in group_rows):
+        gid = _int(gid_s)
+        if gid is None or name in seen_groups or not _REPORTABLE_NAME.match(name):
+            continue
+        in_range = HUMAN_UID_MIN <= gid <= HUMAN_UID_MAX
+        # A user's own private group (same name, their primary GID) is not worth listing.
+        if in_range and name in primary.get(gid, set()):
+            continue
+        if not in_range and name not in extra_groups:
+            continue
+        seen_groups.add(name)
+        members = sorted({m.strip() for m in member_s.split(",") if _REPORTABLE_NAME.match(m.strip())})
+        groups.append({"name": name, "gid": gid, "members": members[:2000]})
+    groups.sort(key=lambda g: (g["gid"], g["name"]))
+    return {"users": users, "groups": groups[:500]}
 
 
 def os_release(root: str = "/") -> tuple[str, str]:

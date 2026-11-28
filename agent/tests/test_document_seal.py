@@ -4,7 +4,7 @@ import json
 import uuid
 
 import pytest
-from conftest import doc_user, make_doc, sign
+from conftest import doc_user, doc_user_v1, make_doc, sign
 
 from pm_agent import document, keys, seal
 
@@ -60,7 +60,19 @@ def test_document_for_another_machine_is_rejected():
         doc_user("alice", shell="bash"),
         doc_user("alice", locked="yes"),
         doc_user("alice", locked=1),
-        doc_user("alice", sudo=True),  # a field from a newer version: reject, don't ignore
+        doc_user("alice", admin=True),  # a field from a newer version: reject, don't ignore
+        doc_user("alice", groups=["sudo"]),
+        doc_user("alice", groups=["docker", "docker"]),
+        doc_user("alice", groups=["Docker"]),
+        doc_user("alice", expires="2027-02-30"),
+        doc_user("alice", expires="tomorrow"),
+        doc_user("alice", max_days=0),
+        doc_user("alice", warn_days=-1),
+        doc_user(
+            "alice",
+            ssh_keys=['command="sh" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'],
+        ),
+        doc_user("alice", ssh_keys=["ssh-dss AAAAB3NzaC1kc3M="]),
         doc_user("alice", password={"id": "not-a-uuid", "sealed_hash": "v1.A.B.C", "force_change": False}),
     ],
     ids=[
@@ -71,6 +83,15 @@ def test_document_for_another_machine_is_rejected():
         "string-bool",
         "int-bool",
         "unknown-field",
+        "sudo-as-group",
+        "duplicate-group",
+        "uppercase-group",
+        "impossible-date",
+        "not-a-date",
+        "zero-max-days",
+        "negative-warn-days",
+        "key-with-options",
+        "dsa-key",
         "bad-id",
     ],
 )
@@ -82,16 +103,44 @@ def test_strict_parsing(user):
 def test_duplicate_keys_and_names_are_rejected():
     text = make_doc(HOST, 1, [doc_user("alice")])
     with pytest.raises(document.DocumentError, match="duplicate key"):
-        document.parse(text.replace('"v":1', '"v":1,"v":1'), host_id=HOST)
+        document.parse(text.replace('"v":2', '"v":2,"v":2'), host_id=HOST)
     with pytest.raises(document.DocumentError, match="only once"):
         document.parse(make_doc(HOST, 1, [doc_user("alice"), doc_user("alice")]), host_id=HOST)
 
 
 def test_newer_document_version_is_rejected():
     data = json.loads(make_doc(HOST, 1))
-    data["v"] = 2
+    data["v"] = 3
     with pytest.raises(document.DocumentError, match="version"):
         document.parse(json.dumps(data), host_id=HOST)
+
+
+def test_version_1_documents_still_parse_with_no_access_settings():
+    doc = document.parse(make_doc(HOST, 1, [doc_user_v1("alice")], version=1), host_id=HOST)
+    alice = doc.users[0]
+    assert (alice.sudo, alice.groups, alice.ssh_keys, alice.expires, alice.max_days) == (False, (), (), None, None)
+    assert doc.groups == ()
+    # ...but version 1 can't carry version 2 fields, and version 2 must carry all of them.
+    with pytest.raises(document.DocumentError):
+        document.parse(make_doc(HOST, 1, [doc_user("alice")], version=1), host_id=HOST)
+    with pytest.raises(document.DocumentError):
+        document.parse(make_doc(HOST, 1, [doc_user_v1("alice")], version=2), host_id=HOST)
+
+
+def test_version_2_access_settings_and_groups():
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@laptop"
+    user = doc_user(
+        "alice", sudo=True, groups=["users", "deploy"], ssh_keys=[key], expires="2027-06-30", max_days=90, warn_days=7
+    )
+    doc = document.parse(make_doc(HOST, 1, [user], groups=["deploy", {"name": "ops", "gid": 4000}]), host_id=HOST)
+    alice = doc.users[0]
+    assert alice.groups == ("deploy", "users") and alice.all_groups == {"sudo", "deploy", "users"}
+    assert alice.ssh_keys == (key,) and alice.expires == "2027-06-30"
+    assert (alice.max_days, alice.warn_days) == (90, 7)
+    assert doc.groups == (document.Group("deploy", None), document.Group("ops", 4000))
+    for bad in (["deploy", "deploy"], [{"name": "ops", "gid": 999}], [{"name": "Ops", "gid": None}]):
+        with pytest.raises(document.DocumentError):
+            document.parse(make_doc(HOST, 1, [], groups=bad), host_id=HOST)
 
 
 # --- Sealing -------------------------------------------------------------------------------

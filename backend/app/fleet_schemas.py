@@ -83,9 +83,29 @@ class InventoryUser(BaseModel):
     managed: bool = False
 
 
+class InventoryGroup(BaseModel):
+    name: LinuxName
+    gid: Annotated[int, Field(ge=0, le=4_294_967_295)]
+    members: Annotated[list[LinuxName], Field(max_length=2_000)] = []
+    # True for groups this agent created.
+    managed: bool = False
+
+
+class AgentLimits(BaseModel):
+    """What the machine's /etc/pm-agent/agent.conf allows (FR-20), so the app offers only that."""
+
+    groups: Annotated[list[LinuxName], Field(max_length=200)] = []
+    # Allowed shells that are also installed.
+    shells: Annotated[list[PathText], Field(max_length=50)] = []
+
+
 class Inventory(BaseModel):
     # Local human users (UID 1000-59999). Never includes password hashes.
     users: Annotated[list[InventoryUser], Field(max_length=5_000)]
+    # Groups in the human GID range (not users' private groups) and the allowed system groups.
+    groups: Annotated[list[InventoryGroup], Field(max_length=500)] = []
+    # Reported by agent 0.3+.
+    limits: AgentLimits | None = None
 
 
 class HostOut(BaseModel):
@@ -121,6 +141,7 @@ class ApplyResults(BaseModel):
     # A whole-document problem (bad signature, wrong machine...); then `users` is empty.
     error: Annotated[str, StringConstraints(max_length=500)] | None = None
     users: Annotated[list[UserResult], Field(max_length=2_000)] = []
+    groups: Annotated[list[UserResult], Field(max_length=500)] = []
 
 
 class HostReportOut(BaseModel):
@@ -192,6 +213,17 @@ Username = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")
 Gecos = Annotated[str, StringConstraints(max_length=128, pattern=r"^[^:,\x00-\x1f\x7f]*$")]
 Shell = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9._/-]{1,254}$")]
 # v1.<ephemeral ECDH public key>.<iv>.<AES-GCM ciphertext>, all base64.
+# One authorized_keys line: "<type> <base64> [comment]", no options. Agents check the key
+# data itself (types, RSA size); the server checks the shape.
+SshKey = Annotated[
+    str,
+    StringConstraints(
+        max_length=16_384,
+        pattern=r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com"
+        r"|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,2}( [^\x00-\x1f\x7f]*)?$",
+    ),
+]
+GroupName = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
 SealedHash = Annotated[
     str,
     StringConstraints(
@@ -223,6 +255,30 @@ class DocUser(_Strict):
     create_home: bool
     locked: bool
     password: DocPassword | None
+    # Version 2 (milestone 3). Absent in version 1 documents.
+    sudo: bool = False
+    groups: Annotated[list[GroupName], Field(max_length=64)] = []
+    ssh_keys: Annotated[list[SshKey], Field(max_length=100)] = []
+    expires: date | None = None
+    max_days: Annotated[int, Field(ge=1, le=99_999)] | None = None
+    warn_days: Annotated[int, Field(ge=0, le=99_999)] | None = None
+
+    @model_validator(mode="after")
+    def _check_access(self) -> "DocUser":
+        if len(self.groups) != len(set(self.groups)):
+            raise ValueError("a group is listed twice")
+        if "sudo" in self.groups:
+            raise ValueError("use the sudo setting for sudo")
+        if len({" ".join(k.split(" ")[:2]) for k in self.ssh_keys}) != len(self.ssh_keys):
+            raise ValueError("an SSH key is listed twice")
+        return self
+
+
+class DocGroup(_Strict):
+    """A group the app creates and deletes on the machine (FR-9)."""
+
+    name: GroupName
+    gid: Annotated[int, Field(ge=1000, le=59_999)] | None = None
 
 
 class DocDeleted(_Strict):
@@ -235,19 +291,30 @@ class DocDeleted(_Strict):
     since: Annotated[int, Field(ge=1)]
 
 
+_V1_USER_FIELDS = {"name", "gecos", "shell", "create_home", "locked", "password"}
+
+
 class DesiredState(_Strict):
-    v: Literal[1]
+    v: Literal[1, 2]
     host_id: uuid.UUID
     generation: Annotated[int, Field(ge=1)]
     issued_at: datetime
     users: Annotated[list[DocUser], Field(max_length=1_000)]
     deleted: Annotated[list[DocDeleted], Field(max_length=1_000)]
+    groups: Annotated[list[DocGroup], Field(max_length=200)] = []
 
     @model_validator(mode="after")
     def _check_names(self) -> "DesiredState":
+        if self.v == 1 and (
+            "groups" in self.model_fields_set or any(u.model_fields_set - _V1_USER_FIELDS for u in self.users)
+        ):
+            raise ValueError("version 1 documents have no access settings or groups")
         names = [u.name for u in self.users] + [d.name for d in self.deleted]
         if len(names) != len(set(names)):
             raise ValueError("each username may appear only once")
+        group_names = [g.name for g in self.groups]
+        if len(group_names) != len(set(group_names)):
+            raise ValueError("each group may appear only once")
         reserved = sorted(set(names) & RESERVED_USERNAMES)
         if reserved:
             raise ValueError(f"reserved usernames: {', '.join(reserved)}")
@@ -256,8 +323,8 @@ class DesiredState(_Strict):
 
 class StateUpload(BaseModel):
     generation: Annotated[int, Field(ge=1)]
-    # The exact JSON text that was signed.
-    document: Annotated[str, StringConstraints(max_length=500_000)]
+    # The exact JSON text that was signed (requests are limited to 1 MB in all).
+    document: Annotated[str, StringConstraints(max_length=900_000)]
     signature: Signature
 
 

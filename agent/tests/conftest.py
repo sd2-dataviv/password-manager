@@ -89,18 +89,18 @@ def sign(admin_key, text: str) -> str:
     return base64.b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).decode()
 
 
-def make_doc(host_id: str, generation: int, users=(), deleted=()) -> str:
-    return json.dumps(
-        {
-            "v": 1,
-            "host_id": host_id,
-            "generation": generation,
-            "issued_at": "2026-11-28T12:00:00Z",
-            "users": list(users),
-            "deleted": list(deleted),
-        },
-        separators=(",", ":"),
-    )
+def make_doc(host_id: str, generation: int, users=(), deleted=(), groups=(), *, version: int = 2) -> str:
+    doc = {
+        "v": version,
+        "host_id": host_id,
+        "generation": generation,
+        "issued_at": "2026-11-28T12:00:00Z",
+        "users": list(users),
+        "deleted": list(deleted),
+    }
+    if version >= 2:
+        doc["groups"] = [g if isinstance(g, dict) else {"name": g, "gid": None} for g in groups]
+    return json.dumps(doc, separators=(",", ":"))
 
 
 def doc_user(name: str, **overrides) -> dict:
@@ -111,8 +111,19 @@ def doc_user(name: str, **overrides) -> dict:
         "create_home": True,
         "locked": False,
         "password": None,
+        "sudo": False,
+        "groups": [],
+        "ssh_keys": [],
+        "expires": None,
+        "max_days": None,
+        "warn_days": None,
         **overrides,
     }
+
+
+def doc_user_v1(name: str, **overrides) -> dict:
+    v2_only = {"sudo", "groups", "ssh_keys", "expires", "max_days", "warn_days"}
+    return {k: v for k, v in doc_user(name, **overrides).items() if k not in v2_only}
 
 
 @pytest.fixture

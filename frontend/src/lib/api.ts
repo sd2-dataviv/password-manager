@@ -81,6 +81,21 @@ export interface InventoryUser {
   managed: boolean;
 }
 
+export interface InventoryGroup {
+  name: string;
+  gid: number;
+  members: string[];
+  /** Created by the app. */
+  managed: boolean;
+}
+
+/** What the machine's /etc/pm-agent/agent.conf allows (agent 0.3+). */
+export interface AgentLimits {
+  groups: string[];
+  /** Allowed shells that are installed. */
+  shells: string[];
+}
+
 export interface UserResult {
   name: string;
   status: 'applied' | 'failed';
@@ -92,12 +107,13 @@ export interface ApplyResults {
   generation: number;
   error?: string | null;
   users: UserResult[];
+  groups?: UserResult[];
 }
 
 export interface HostReport {
   received_at: string;
   applied_generation: number;
-  inventory: { users: InventoryUser[] };
+  inventory: { users: InventoryUser[]; groups?: InventoryGroup[]; limits?: AgentLimits | null };
   results: ApplyResults | null;
 }
 

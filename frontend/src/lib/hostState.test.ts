@@ -5,8 +5,12 @@ import { b64encode } from './encoding';
 import { createSigningKey, fingerprint, signText, trustMessage, verifyText, type AdminSigningKey } from './fleet';
 import {
   emptyState,
+  agentIsOutdated,
+  groupNameProblem,
+  groupSyncState,
   loadDesiredState,
   nextState,
+  NO_ACCESS,
   publishState,
   sealNewPassword,
   stateMessage,
@@ -61,6 +65,7 @@ const user = (name: string, overrides: Partial<DocUser> = {}): DocUser => ({
   create_home: true,
   locked: false,
   password: null,
+  ...NO_ACCESS,
   ...overrides,
 });
 
@@ -154,6 +159,81 @@ describe('desired state', () => {
     expect(syncState('bob', doc, detail(r))).toEqual({ state: 'failed', error: 'boom' });
     expect(syncState('alice', doc, detail(report(3, [inv('alice', false)])))).toEqual({ state: 'unconfirmed' });
     expect(syncState('alice', doc, detail(report(3, [])))).toEqual({ state: 'missing' });
+  });
+
+  it('reads milestone 2 (version 1) documents as version 2', async () => {
+    const key = await adminKey();
+    const api = memoryApi();
+    const { sudo, groups, ssh_keys, expires, max_days, warn_days, ...v1user } = user('alice');
+    void [sudo, groups, ssh_keys, expires, max_days, warn_days];
+    const text = JSON.stringify({
+      v: 1,
+      host_id: HOST_ID,
+      generation: 1,
+      issued_at: '2026-11-01T00:00:00Z',
+      users: [v1user],
+      deleted: [],
+    });
+    api.records.push({
+      generation: 1,
+      document: text,
+      signature: await signText(key, stateMessage(text)),
+      created_at: '',
+    });
+    const doc = await loadDesiredState(api, HOST_ID, key);
+    expect(doc).toMatchObject({ v: 2, groups: [], users: [user('alice')] });
+    // The next change is published as version 2.
+    expect(nextState(doc, { kind: 'put', user: user('bob') }, null).v).toBe(2);
+  });
+
+  it('adds and deletes managed groups, taking members out first', () => {
+    let doc = nextState(emptyState(HOST_ID), { kind: 'putGroup', group: { name: 'deploy', gid: null } }, null);
+    doc = nextState(doc, { kind: 'put', user: user('alice', { groups: ['deploy', 'docker'], sudo: true }) }, null);
+    expect(doc.groups).toEqual([{ name: 'deploy', gid: null }]);
+    doc = nextState(doc, { kind: 'deleteGroup', name: 'deploy' }, null);
+    expect(doc.groups).toEqual([]);
+    expect(doc.users[0]).toMatchObject({ groups: ['docker'], sudo: true });
+    expect(doc.generation).toBe(3);
+  });
+
+  it('checks new group names', () => {
+    const doc: DesiredState = { ...emptyState(HOST_ID), groups: [{ name: 'deploy', gid: null }] };
+    const r: HostReport = {
+      ...report(1, [inv('alice')]),
+      inventory: {
+        users: [inv('alice')],
+        groups: [{ name: 'devs', gid: 1005, members: [], managed: false }],
+        limits: { groups: ['sudo', 'docker'], shells: ['/bin/bash'] },
+      },
+    };
+    expect(groupNameProblem('web', doc, r)).toBeNull();
+    expect(groupNameProblem('Web', doc, r)).toMatch(/lowercase/);
+    expect(groupNameProblem('deploy', doc, r)).toMatch(/already managed/);
+    expect(groupNameProblem('docker', doc, r)).toMatch(/system group/);
+    expect(groupNameProblem('root', doc, r)).toMatch(/system group/);
+    expect(groupNameProblem('devs', doc, r)).toMatch(/already exists/);
+    expect(groupNameProblem('alice', doc, r)).toMatch(/already exists/);
+  });
+
+  it('works out each group’s status from the report', () => {
+    const doc: DesiredState = { ...emptyState(HOST_ID), generation: 2, groups: [{ name: 'deploy', gid: null }] };
+    const detail = (r: HostReport | null) => ({ report: r }) as never;
+    const withGroups = (groups: { name: string; managed: boolean }[], results: HostReport['results'] = null) => ({
+      ...report(2, [], results),
+      inventory: { users: [], groups: groups.map((g) => ({ ...g, gid: 1001, members: [] })) },
+    });
+    expect(groupSyncState('deploy', doc, detail(report(1)))).toEqual({ state: 'pending' });
+    expect(groupSyncState('deploy', doc, detail(withGroups([{ name: 'deploy', managed: true }])))).toEqual({
+      state: 'synced',
+    });
+    expect(groupSyncState('deploy', doc, detail(withGroups([])))).toEqual({ state: 'missing' });
+    const failed = { generation: 2, users: [], groups: [{ name: 'deploy', status: 'failed' as const, error: 'boom' }] };
+    expect(groupSyncState('deploy', doc, detail(withGroups([], failed)))).toEqual({ state: 'failed', error: 'boom' });
+  });
+
+  it('knows which agents are too old for version 2 documents', () => {
+    expect(['0.1.0', '0.2.0', '0.2.9'].map(agentIsOutdated)).toEqual([true, true, true]);
+    expect(['0.3.0', '0.3.1', '0.10.0', '1.0.0'].map(agentIsOutdated)).toEqual([false, false, false, false]);
   });
 });
 

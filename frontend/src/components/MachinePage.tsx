@@ -4,24 +4,30 @@ import {
   type AuditEvent,
   type HostDetail,
   type HostInfo,
+  type InventoryGroup,
   type InventoryUser,
   type VaultApi,
 } from '../lib/api';
 import type { AdminSigningKey, HostTrust } from '../lib/fleet';
 import { formatDate, formatDateTime, formatRelative } from '../lib/format';
 import {
+  agentIsOutdated,
   documentError,
+  groupSyncState,
   loadDesiredState,
+  MIN_AGENT_VERSION,
   nextState,
   publishState,
   syncState,
   type Change,
   type DesiredState,
+  type DocGroup,
   type DocUser,
   type SyncState,
 } from '../lib/hostState';
 import { describeEvent } from './Activity';
 import { ConfirmFingerprint } from './ConfirmFingerprint';
+import { DeleteGroupDialog, GroupDialog } from './GroupDialog';
 import { Icon } from './Icon';
 import { useToast } from './Toast';
 import { DeleteUserDialog, UserDialog, type SavePassword, type UserDialogMode } from './UserDialog';
@@ -39,7 +45,11 @@ interface MachinePageProps {
   onSavePassword: SavePassword;
 }
 
-type Dialog = UserDialogMode | { kind: 'delete'; user: DocUser };
+type Dialog =
+  | UserDialogMode
+  | { kind: 'delete'; user: DocUser }
+  | { kind: 'createGroup' }
+  | { kind: 'deleteGroup'; group: DocGroup };
 
 export function MachinePage({
   api,
@@ -146,8 +156,14 @@ export function MachinePage({
   const others = inventory.filter((u) => !u.managed && !managedNames.has(u.name));
   const deleting = (desired?.deleted ?? []).filter((d) => byName.get(d.name)?.managed);
   const refused = desired && detail ? documentError(desired, detail) : null;
-  // Agents before 0.2.0 (milestone 1) only report; they never fetch changes.
-  const oldAgent = /^0\.[01]\./.test(host.agent_version);
+  // Before 0.2 agents only report; 0.2 can't read the version 2 documents published since 0.3.
+  const oldAgent = agentIsOutdated(host.agent_version);
+  const localGroups = new Map((detail?.report?.inventory.groups ?? []).map((g) => [g.name, g]));
+  const wantedGroups = new Set((desired?.groups ?? []).map((g) => g.name));
+  const deletingGroups = [...localGroups.values()].filter((g) => g.managed && !wantedGroups.has(g.name));
+  const groupFailures = new Map(
+    (detail?.report?.results?.groups ?? []).filter((r) => r.status === 'failed').map((r) => [r.name, r.error ?? '']),
+  );
 
   return (
     <div className="machine-page">
@@ -204,9 +220,10 @@ export function MachinePage({
         )}
         {oldAgent && (
           <p className="form-error spaced-below" role="alert">
-            {host.name} reports agent {host.agent_version}, which can’t apply changes. Copy the latest agent/ folder to
-            the machine, run sudo ./install.sh, then sudo systemctl restart pm-agent. If you already did, an old agent
-            process is still running: check with pgrep -af pm-agent.
+            {host.name} reports agent {host.agent_version}, which can’t apply these changes (it needs{' '}
+            {MIN_AGENT_VERSION} or later). Copy the latest agent/ folder to the machine, run sudo ./install.sh, then
+            sudo systemctl daemon-reload and sudo systemctl restart pm-agent. If you already did, an old agent process
+            is still running: check with pgrep -af pm-agent.
           </p>
         )}
         {pending && !refused && !oldAgent && (
@@ -273,6 +290,76 @@ export function MachinePage({
           </div>
         )}
       </section>
+
+      {detail?.report && desired && (
+        <section className="card spaced-below">
+          <div className="card-header">
+            <h3>Groups managed here</h3>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setDialog({ kind: 'createGroup' })}
+              disabled={!canManage}
+              title={!canManage ? 'Confirm the machine first' : undefined}
+            >
+              <Icon name="plus" /> New group
+            </button>
+          </div>
+          {desired.groups.length === 0 && deletingGroups.length === 0 ? (
+            <p className="meta">
+              Users can be added to {(detail.report.inventory.limits?.groups ?? []).join(', ') || 'the groups'} allowed
+              in /etc/pm-agent/agent.conf. Create a group here when they need one of their own, such as for a shared
+              project directory.
+            </p>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Group</th>
+                    <th>Status</th>
+                    <th>Members</th>
+                    <th>
+                      <span className="sr-only">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {desired.groups.map((g) => (
+                    <GroupRow
+                      key={g.name}
+                      group={g}
+                      local={localGroups.get(g.name)}
+                      sync={groupSyncState(g.name, desired, detail)}
+                      disabled={!canManage}
+                      onDelete={() => setDialog({ kind: 'deleteGroup', group: g })}
+                    />
+                  ))}
+                  {deletingGroups.map((g) => (
+                    <tr key={g.name} className="row-muted">
+                      <td>
+                        <span className="mono">{g.name}</span>
+                      </td>
+                      <td colSpan={3}>
+                        {groupFailures.has(g.name) ? (
+                          <span className="badge badge-danger" title={groupFailures.get(g.name)}>
+                            Could not delete
+                          </span>
+                        ) : (
+                          <span className="badge badge-muted">Being deleted</span>
+                        )}
+                        {groupFailures.get(g.name) && (
+                          <span className="meta text-danger"> {groupFailures.get(g.name)}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {detail?.report && (
         <section className="card spaced-below">
@@ -357,27 +444,30 @@ export function MachinePage({
         )}
       </section>
 
-      {dialog && desired && detail && dialog.kind !== 'delete' && (
-        <UserDialog
-          mode={dialog}
-          host={host}
-          signingKey={signingKey}
-          desired={desired}
-          report={detail.report}
-          onSavePassword={onSavePassword}
-          onSubmit={async (user) => {
-            await publish({ kind: 'put', user });
-            notify(
-              dialog.kind === 'create'
-                ? `${user.name} will be created on ${host.name}.`
-                : dialog.kind === 'password'
-                  ? `New password for ${user.name} saved and sent to ${host.name}.`
-                  : `Changes to ${user.name} sent to ${host.name}.`,
-            );
-          }}
-          onClose={() => setDialog(null)}
-        />
-      )}
+      {dialog &&
+        desired &&
+        detail &&
+        (dialog.kind === 'create' || dialog.kind === 'edit' || dialog.kind === 'password') && (
+          <UserDialog
+            mode={dialog}
+            host={host}
+            signingKey={signingKey}
+            desired={desired}
+            report={detail.report}
+            onSavePassword={onSavePassword}
+            onSubmit={async (user) => {
+              await publish({ kind: 'put', user });
+              notify(
+                dialog.kind === 'create'
+                  ? `${user.name} will be created on ${host.name}.`
+                  : dialog.kind === 'password'
+                    ? `New password for ${user.name} saved and sent to ${host.name}.`
+                    : `Changes to ${user.name} sent to ${host.name}.`,
+              );
+            }}
+            onClose={() => setDialog(null)}
+          />
+        )}
       {dialog?.kind === 'delete' && (
         <DeleteUserDialog
           user={dialog.user}
@@ -389,7 +479,69 @@ export function MachinePage({
           onClose={() => setDialog(null)}
         />
       )}
+      {dialog?.kind === 'createGroup' && desired && detail && (
+        <GroupDialog
+          host={host}
+          desired={desired}
+          report={detail.report}
+          onSubmit={async (group) => {
+            await publish({ kind: 'putGroup', group });
+            notify(`Group ${group.name} will be created on ${host.name}.`);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'deleteGroup' && desired && (
+        <DeleteGroupDialog
+          group={dialog.group}
+          members={desired.users.filter((u) => u.groups.includes(dialog.group.name)).map((u) => u.name)}
+          host={host}
+          onSubmit={async () => {
+            await publish({ kind: 'deleteGroup', name: dialog.group.name });
+            notify(`Group ${dialog.group.name} will be deleted from ${host.name}.`);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
     </div>
+  );
+}
+
+interface GroupRowProps {
+  group: DocGroup;
+  local: InventoryGroup | undefined;
+  sync: SyncState;
+  disabled: boolean;
+  onDelete: () => void;
+}
+
+function GroupRow({ group, local, sync, disabled, onDelete }: GroupRowProps) {
+  return (
+    <tr>
+      <td>
+        <div className="user-cell">
+          <span className="mono">{group.name}</span>
+          <span className="meta">GID {local?.gid ?? group.gid ?? 'next free'}</span>
+          {sync.state === 'failed' && <span className="meta text-danger">{sync.error}</span>}
+        </div>
+      </td>
+      <td>{sync.state === 'synced' ? <span className="badge badge-ok">Created</span> : <SyncBadge sync={sync} />}</td>
+      <td>{local?.members.length ? local.members.join(', ') : '—'}</td>
+      <td>
+        <div className="row-actions">
+          <button
+            type="button"
+            className="icon-btn danger"
+            onClick={onDelete}
+            disabled={disabled}
+            aria-label={`Delete group ${group.name}`}
+            title="Delete group"
+          >
+            <Icon name="trash" />
+          </button>
+        </div>
+      </td>
+    </tr>
   );
 }
 
@@ -436,13 +588,22 @@ interface ManagedRowProps {
 }
 
 function ManagedRow({ user, local, sync, busy, disabled, onEdit, onPassword, onLock, onDelete }: ManagedRowProps) {
-  const groups = local?.groups.filter((g) => g !== user.name) ?? [];
+  // What the machine should have; memberships added there by hand are shown too, as they're kept.
+  const extra = local?.groups.filter((g) => g !== user.name && g !== 'sudo' && !user.groups.includes(g)) ?? [];
+  const groups = [...user.groups, ...extra];
+  const today = new Date().toISOString().slice(0, 10);
+  const keysOnMachine = local?.ssh_key_count ?? null;
   return (
     <tr>
       <td>
         <div className="user-cell">
           <span className="mono">{user.name}</span>
           {user.gecos && <span className="meta">{user.gecos}</span>}
+          {user.expires && (
+            <span className={`meta${user.expires <= today ? ' text-danger' : ''}`}>
+              {user.expires <= today ? 'Expired' : 'Expires'} {formatDate(user.expires)}
+            </span>
+          )}
           {sync.state === 'failed' && <span className="meta text-danger">{sync.error}</span>}
         </div>
       </td>
@@ -456,9 +617,22 @@ function ManagedRow({ user, local, sync, busy, disabled, onEdit, onPassword, onL
           <SyncBadge sync={sync} />
         </div>
       </td>
-      <td>{groups.join(', ') || '—'}</td>
       <td>
-        {local ? local.ssh_key_count === null ? <span title="Not readable safely">?</span> : local.ssh_key_count : '—'}
+        {user.sudo && <span className="badge badge-accent">sudo</span>} {groups.join(', ') || (user.sudo ? '' : '—')}
+      </td>
+      <td>
+        <span
+          title={
+            keysOnMachine !== null && keysOnMachine > user.ssh_keys.length
+              ? `${keysOnMachine} on the machine, including keys added there by hand`
+              : undefined
+          }
+        >
+          {user.ssh_keys.length}
+          {keysOnMachine !== null &&
+            keysOnMachine > user.ssh_keys.length &&
+            ` (+${keysOnMachine - user.ssh_keys.length})`}
+        </span>
       </td>
       <td>
         <div className="row-actions">
