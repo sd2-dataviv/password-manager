@@ -18,7 +18,7 @@ from .db import engine
 from .logging_config import configure_logging
 from .maintenance import maintenance_loop
 from .middleware import BodySizeLimitMiddleware, install_middleware
-from .routers import auth, platform_auth, vault
+from .routers import agent, auth, hosts, platform_auth, vault
 
 settings = get_settings()
 configure_logging(settings.log_level, settings.json_logs)
@@ -67,6 +67,8 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=[*settings.trusted_hosts
 app.include_router(auth.router)
 app.include_router(platform_auth.router)
 app.include_router(vault.router)
+app.include_router(hosts.router)
+app.include_router(agent.router)
 
 
 @app.get("/api/health", tags=["ops"])

@@ -99,6 +99,16 @@ const PATHS = {
       <line x1="12" y1="17" x2="12.01" y2="17" />
     </>
   ),
+  server: (
+    <>
+      <rect x="2" y="2" width="20" height="8" rx="2" />
+      <rect x="2" y="14" width="20" height="8" rx="2" />
+      <line x1="6" y1="6" x2="6.01" y2="6" />
+      <line x1="6" y1="18" x2="6.01" y2="18" />
+    </>
+  ),
+  activity: <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />,
+  check: <polyline points="20 6 9 17 4 12" />,
 } satisfies Record<string, ReactElement>;
 
 export type IconName = keyof typeof PATHS;

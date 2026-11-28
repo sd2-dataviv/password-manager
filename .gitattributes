@@ -2,3 +2,4 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
 deploy/Caddyfile text eol=lf
+agent/** text eol=lf

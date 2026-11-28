@@ -68,6 +68,70 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  agent:
+    name: agent (Ubuntu ${{ matrix.ubuntu }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        if: matrix.ubuntu == '24.04'
+        working-directory: agent
+        run: |
+          pip install "$(grep '^ruff==' ../backend/requirements-dev.txt)"
+          ruff check .
+          ruff format --check .
+      - name: Unit tests on Ubuntu's own Python and python3-cryptography
+        run: |
+          docker build -q -f agent/tests/Dockerfile --build-arg UBUNTU=${{ matrix.ubuntu }} -t pm-agent-test agent
+          docker run --rm pm-agent-test
+      - name: install.sh works and the systemd unit is valid
+        run: |
+          docker run --rm -v "$PWD/agent:/src:ro" ubuntu:${{ matrix.ubuntu }} sh -ec '
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd >/dev/null
+            cd /src && ./install.sh
+            systemd-analyze verify /etc/systemd/system/pm-agent.service
+            pm-agent --version'
+
+  e2e:
+    name: end-to-end (Ubuntu ${{ matrix.ubuntu }})
+    runs-on: ubuntu-latest
+    needs: [backend, agent]
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04"]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: vault
+          POSTGRES_PASSWORD: vault
+          POSTGRES_DB: vault
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U vault -d vault"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Real server + real agent in an Ubuntu container
+        env:
+          PM_E2E: "1"
+          PM_E2E_UBUNTU: ${{ matrix.ubuntu }}
+        run: pytest ../agent/e2e -v -p no:cacheprovider
+
   docker:
     runs-on: ubuntu-latest
     needs: [backend, frontend]

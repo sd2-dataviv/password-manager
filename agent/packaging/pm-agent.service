@@ -1,0 +1,43 @@
+[Unit]
+Description=Password manager agent (local user management)
+Documentation=https://github.com/sd2-dataviv/password-manager/blob/main/docs/linux-user-management.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/pm-agent/identity.json
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/pm-agent run
+Restart=on-failure
+RestartSec=10
+# 78 = not enrolled, or the machine was removed in the password manager: don't loop.
+RestartPreventExitStatus=78
+
+# Sandboxing. Milestone 1 only reads the user database, so /etc and /home are read-only;
+# later milestones open exactly the paths that user management writes.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+StateDirectory=pm-agent
+StateDirectoryMode=0700
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Read users' ~/.ssh/authorized_keys; nothing else needs privileges yet.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+MemoryMax=100M
+
+[Install]
+WantedBy=multi-user.target

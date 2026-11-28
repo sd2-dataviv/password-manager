@@ -1,0 +1,362 @@
+# Linux User Management: Requirements & Design
+
+| | |
+| --- | --- |
+| **Status** | Approved 2026-11-28. Milestone 1 in progress. |
+| **Feature** | Manage local users on Ubuntu machines from the password manager |
+| **Scope decided** | Agent on each machine · Ubuntu 22.04 / 24.04 LTS · one admin · users, passwords, `sudo`, groups, SSH keys, expiry |
+| **Decisions** | [Section 9](#9-decisions) |
+
+---
+
+## 1. Summary
+
+The admin signs in to the password manager and, for each registered Ubuntu machine, can:
+
+- create, lock, unlock and delete local users, and set or rotate their passwords
+- grant or remove `sudo` and other group memberships, set the login shell, and manage SSH public keys
+- set account expiry and password-aging rules
+- see what is actually on each machine, when someone changed a managed user by hand ("drift"), and a full audit log
+
+A small agent installed on each machine does the work. It connects **out** to the app over HTTPS, so no inbound ports are opened on the machines and the server never holds SSH or root credentials.
+
+The design keeps the app's existing security guarantee and extends it to the fleet. **Even if the app server or its database is completely compromised, the attacker can neither learn users' passwords nor make any change on a machine.** Two mechanisms provide this (both detailed in [Section 5](#5-security-design)):
+
+1. **Changes are signed in the admin's browser.** The private signing key lives in the admin's encrypted vault, and every agent pins the matching public key at enrollment. A change the admin did not sign is rejected.
+2. **Passwords are hashed and encrypted in the browser.** The browser encrypts each password hash directly to the target agent's key, so the server only ever relays ciphertext.
+
+---
+
+## 2. Requirements
+
+### 2.1 Functional requirements
+
+| ID | Requirement |
+| --- | --- |
+| **FR-1** | The admin can register a machine. The app generates a one-time enrollment command to run on the machine; the token in it expires after 1 hour and works only once. |
+| **FR-2** | The admin can see each machine's name, Ubuntu version, agent version, online/offline status, last check-in time and sync status. |
+| **FR-3** | The admin can remove a machine. Its agent stops receiving changes; users already created stay on the machine. |
+| **FR-4** | Create a user: username, full name (GECOS), login shell, whether to create a home directory. |
+| **FR-5** | Set a user's password. By default the app generates a strong password and saves it to the admin's vault as a login item (`alice@web-01`). The admin can instead type one (it must be at least 12 characters and pass the strength check). |
+| **FR-6** | Force a password change at next login (`chage -d 0`). |
+| **FR-7** | Grant or revoke `sudo` (membership of the `sudo` group). |
+| **FR-8** | Add or remove membership of other groups (for example `docker`, `adm`). Only groups on the machine's allow-list can be used ([FR-20](#21-functional-requirements)). |
+| **FR-9** | Create and delete app-managed groups (GID ≥ 1000). |
+| **FR-10** | Add or remove SSH public keys (ed25519, ecdsa, rsa ≥ 3072 bits). Each key is validated before it is written. |
+| **FR-11** | Set an account expiry date (`chage -E`), maximum password age and warning period (`chage -M`, `-W`). |
+| **FR-12** | Lock a user. Locking blocks **both** password and SSH-key logins: the password is locked (`usermod -L`) **and** the account is expired (`chage -E 0`). Unlocking reverses both. |
+| **FR-13** | Delete a user. The home directory is kept by default; the admin can choose to delete it, and to end the user's running sessions. |
+| **FR-14** | Adopt an existing user (UID 1000–59999) so the app manages it from then on. The user's existing SSH keys and groups are kept unless the admin removes them. |
+| **FR-15** | Each machine reports its real state (managed users, their groups, keys, lock and expiry, and a list of unmanaged human users). The app compares this with the desired state and shows per-user status: *In sync*, *Pending*, *Failed (reason)* or *Drift*. |
+| **FR-16** | When drift is detected, the admin chooses: **Re-apply** (overwrite the machine) or **Accept** (update the desired state to match the machine). The app never silently overwrites local changes. |
+| **FR-17** | Rotate a user's password: generate a new one, update the vault item, and apply it. |
+| **FR-18** | An audit log records every change (who, when, machine, user, before/after, outcome) and every enrollment or removal. It can be filtered by machine and user. Entries cannot be edited or deleted through the app. |
+| **FR-19** | Bulk action: apply one user definition (for example "create `deploy` with these keys") to several machines at once. |
+| **FR-20** | Local safety settings on each machine, in `/etc/pm-agent/agent.conf` (INI format, read with Python's standard `configparser`) and editable only by root on that machine: allowed groups, allowed shells, and a list of usernames the agent must never touch. |
+
+### 2.2 Non-functional requirements
+
+| ID | Requirement |
+| --- | --- |
+| **NFR-1 Security** | Compromise of the server or database must not allow running commands on machines, changing users, or learning passwords ([Section 5](#5-security-design)). |
+| **NFR-2 Safety** | The agent never modifies `root`, system accounts (UID < 1000 or ≥ 60000), users on the local deny-list, or users the app does not manage. |
+| **NFR-3 Latency** | A change normally reaches a machine within 60 seconds (30-second polling plus random jitter). |
+| **NFR-4 Resilience** | Machines can be offline. Changes queue on the server and apply when the agent reconnects. The agent retries with exponential backoff. |
+| **NFR-5 Footprint** | The agent uses only packages from Ubuntu's main archive (`python3`, `python3-cryptography`, `passwd`, `openssh-client`), uses < 50 MB of memory, and has no listening ports. |
+| **NFR-6 Scale** | At least 500 machines per admin account with the current single-server deployment. |
+| **NFR-7 Auditability** | Every requirement above maps to at least one automated test ([Section 7](#7-test-plan)). |
+| **NFR-8 Compatibility** | Ubuntu 22.04 LTS and 24.04 LTS, on amd64 and arm64. |
+
+### 2.3 Out of scope for v1
+
+Multiple admins, roles, and approval workflows · non-Ubuntu distributions · LDAP/Active Directory/SSSD · custom `sudoers` rules (v1 grants sudo only through the `sudo` group) · real-time push (polling only) · managing the agent's own upgrades from the UI.
+
+---
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser["Admin's browser"]
+        UI[React UI]
+        K["Vault key + admin signing key<br/>(in memory only)"]
+    end
+    subgraph Server["App server"]
+        API[FastAPI]
+        DB[(PostgreSQL)]
+    end
+    subgraph Host["Each Ubuntu machine"]
+        AG["pm-agent<br/>(systemd, root)"]
+        OS["/etc/passwd, shadow,<br/>group, ~/.ssh"]
+    end
+
+    UI -- "signed desired state +<br/>encrypted password hashes" --> API
+    API --- DB
+    AG -- "HTTPS poll (outbound only)" --> API
+    AG -- "useradd / usermod / chpasswd -e /<br/>gpasswd / chage" --> OS
+```
+
+**Model: desired state with a generation number.** For each machine, the server stores a *desired-state document*: the complete list of users and groups the app manages there.
+
+- Every edit the admin makes produces a new document with `generation + 1`, signed in the browser.
+- The agent polls. When it sees a newer generation it verifies the signature, works out the difference from what is actually on the machine, applies it, and reports the results.
+- On every poll the agent also reports the machine's real state, which is how drift is detected.
+
+A desired-state model was chosen over a queue of individual commands. It is idempotent (re-applying is always safe), copes naturally with machines that were offline, and makes drift detection a straightforward comparison.
+
+### 3.1 Desired-state document
+
+The document is stored and transmitted as the exact signed bytes; the agent verifies the signature over those bytes before parsing them.
+
+```json
+{
+  "v": 1,
+  "host_id": "8f0c…",
+  "generation": 42,
+  "issued_at": "2026-11-28T10:15:00Z",
+  "groups": [{ "name": "deployers", "gid": null }],
+  "users": [
+    {
+      "name": "alice",
+      "gecos": "Alice Doe",
+      "shell": "/bin/bash",
+      "create_home": true,
+      "adopted": false,
+      "locked": false,
+      "sudo": true,
+      "groups": ["docker", "deployers"],
+      "ssh_keys": ["ssh-ed25519 AAAAC3… alice@laptop"],
+      "account_expires": "2027-06-30",
+      "password": {
+        "id": "p-7d1e…",
+        "sealed_hash": "v1.<ephemeral pubkey>.<iv>.<ciphertext>",
+        "force_change": true,
+        "max_days": 90,
+        "warn_days": 7
+      }
+    }
+  ]
+}
+```
+
+- `password.id` changes only when the admin sets a new password, so the agent re-applies a password only when it actually changed.
+- `sealed_hash` is the password's SHA-512-crypt hash, encrypted to this machine's agent key. Only that agent can open it.
+- Deletions: a user removed from `users` is deleted by the agent, using the options recorded with that change.
+
+### 3.2 Flows
+
+**Enrollment** (mutual key pinning, like SSH host keys):
+
+```mermaid
+sequenceDiagram
+    actor Admin
+    participant B as Browser
+    participant S as Server
+    participant A as Agent (on machine)
+    Admin->>B: Add machine "web-01"
+    B->>S: create enrollment token
+    S-->>B: token (1 h, single use)
+    B-->>Admin: command incl. token + admin key fingerprint
+    Admin->>A: sudo pm-agent enroll --server URL --token T --admin-key SHA256:ab…
+    A->>A: generate agent keypair, pin admin key fingerprint
+    A->>S: enroll(token, admin key fingerprint, agent public key, hostname, os)
+    S->>S: fingerprint matches the account's key? (otherwise reject; token not used up)
+    S-->>A: host_id + agent bearer token + admin public key
+    A->>A: check the returned key against the pinned fingerprint
+    A-->>Admin: prints agent key fingerprint SHA256:cd…
+    Admin->>B: confirm fingerprint matches what the machine printed
+    B->>S: mark machine trusted (signed)
+```
+
+The final confirmation step matters. Without it, a compromised server could hand the browser its own key in place of the agent's, and then read the password hashes.
+
+**Making a change:**
+
+1. The admin edits a user in the UI.
+2. If a new password is set, the browser generates it, saves it to the vault, computes the SHA-512-crypt hash, and encrypts the hash to the agent's pinned public key.
+3. The browser fetches the current document, checks the admin's own signature on it, applies the edit, sets `generation + 1`, signs it, and uploads it.
+4. The server checks the signature and structure, stores the document, and writes an audit entry with a readable before/after diff (everything except passwords is readable to the server).
+5. On its next poll the agent downloads the document, verifies it, applies the changes, and reports each user's result. The UI updates the status.
+
+---
+
+## 4. Components
+
+### 4.1 Server (FastAPI): new data model
+
+| Table | Purpose |
+| --- | --- |
+| `admin_signing_keys` | Admin's public signing key (ECDSA P-256) and fingerprint. The private key (with a copy of the public key) is encrypted in the browser with the admin's vault key and stored here. The browser refuses to use a public key that doesn't match its encrypted copy. |
+| `hosts` | Owner, display name, hostname, OS, agent version, agent public key and fingerprint, hash of the agent's bearer token, `trusted_at`, `last_seen_at`, `applied_generation`, status. |
+| `enrollment_tokens` | Hash of the token, owner, `expires_at`, `used_at`. |
+| `host_states` (M2) | One row per generation: signed document, signature, author, created time. Kept as history for audit and rollback. |
+| `host_reports` | Latest report per machine: applied generation, per-user results, real state (inventory). |
+| `audit_events` | Append-only: actor, action, machine, target user, diff (JSON), outcome, request ID, time. A database trigger rejects `UPDATE` and `DELETE`. |
+
+**API.** These endpoints are for the admin; they use the existing session auth and the existing per-IP rate limits:
+
+| Method & path | Purpose |
+| --- | --- |
+| `POST /api/hosts/enrollment-tokens` | Create a one-time enrollment token |
+| `GET /api/hosts`, `GET /api/hosts/{id}` | List machines, show one (with latest report) |
+| `POST /api/hosts/{id}/trust` | Admin confirms the agent key fingerprint |
+| `DELETE /api/hosts/{id}` | Remove a machine |
+| `GET /api/hosts/{id}/state` | Current signed document |
+| `PUT /api/hosts/{id}/state` | Upload a new signed document (must be exactly the current generation + 1) |
+| `GET /api/audit` | Audit log, filterable |
+| `PUT /api/signing-key` | Register the admin's public signing key (first use only) |
+
+**Agent endpoints.** These use a separate per-machine bearer token and a separate rate limit:
+
+| Method & path | Purpose |
+| --- | --- |
+| `POST /api/agent/enroll` | Exchange an enrollment token for `host_id` and an agent token |
+| `GET /api/agent/state` | Latest signed document (`304 Not Modified` if unchanged) |
+| `POST /api/agent/report` | Results and real state |
+
+### 4.2 Agent (`pm-agent`)
+
+- **Runtime:** Python 3.10+ standard library plus `python3-cryptography`, so it installs with `apt` and has no `pip` dependencies.
+- **Packaging:** a `.deb` (architecture `all`) built in CI. It contains `/usr/lib/pm-agent/`, the `/usr/sbin/pm-agent` CLI, a systemd unit, and `/etc/pm-agent/agent.conf`. Until then, `agent/install.sh` installs the same files from a source checkout.
+- **Privileges:** runs as root, because it has to. The systemd unit is sandboxed as far as user management allows: `ProtectKernel*`, `PrivateTmp`, `NoNewPrivileges`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, and `ProtectSystem=strict` with write access only to `/etc` (passwd, shadow, group, gshadow and their lock and backup files), `/home`, `/var/mail` and `/var/lib/pm-agent`.
+- **State on disk:** `/var/lib/pm-agent/` (mode 0700) holds the agent private key, the pinned admin key, the last applied generation, and the list of managed users and groups.
+
+**How it applies changes** (the rules every change must pass):
+
+1. Verify the ECDSA signature against the pinned admin key. Check that `host_id` matches this machine and that `generation` is greater than the last one applied. Anything else is rejected and reported.
+2. Validate each entry:
+   - usernames match `^[a-z_][a-z0-9_-]{0,31}$`
+   - the username is not on the reserved or deny-list
+   - shells are listed in `/etc/shells` and allowed by the local config
+   - groups are on the local allow-list
+   - SSH keys are checked with `ssh-keygen -l`
+3. Refuse to create a user that already exists unless `adopted: true`. Refuse to touch any user with UID < 1000 or ≥ 60000.
+4. Plan the steps needed, then run them one user at a time. Commands are run as argument lists, never through a shell. Password hashes go to `chpasswd -e` on stdin, so they never appear in the process list.
+5. Write SSH keys safely:
+   - `authorized_keys` is written **as the target user** (privileges dropped with `setpriv`), to a temporary file that is then renamed into place
+   - this stops symlink tricks in a user's home directory from overwriting system files
+   - keys are kept between `# BEGIN pm-agent` / `# END pm-agent` markers, so keys the user added outside the markers are preserved
+6. Report each user's outcome. If one user fails, the others are still applied.
+
+**Polling:** every 30 seconds with ±20 % jitter, exponential backoff when errors occur, and a full real-state report at least every 5 minutes.
+
+### 4.3 Frontend (React)
+
+- **Servers page:** machines list with status badges (online/offline, in sync, pending, drift, failed) and an *Add machine* wizard (enrollment command, then fingerprint confirmation).
+- **Machine detail:** users table showing sudo, groups, key count, expiry, locked and status, plus an *Unmanaged users* panel with an *Adopt* button.
+- **User dialog:** identity, password (*Generate & save to vault*, or *Set manually*), sudo toggle, groups, SSH keys, expiry, lock and delete.
+- **Audit log page.**
+- **New crypto code in `src/lib/`:**
+  - SHA-512-crypt (with test vectors that must match Ubuntu's `openssl passwd -6`)
+  - sealing a hash to the agent's key (ECDH P-256 → HKDF-SHA256 → AES-256-GCM)
+  - ECDSA P-256 signing
+  - all of it uses Web Crypto, with no new dependencies
+
+---
+
+## 5. Security design
+
+### 5.1 Keys
+
+| Key | Where it lives | Who can use it |
+| --- | --- | --- |
+| Admin signing key (ECDSA P-256) | Private key in the admin's encrypted vault. Public key on the server and pinned on every agent. | Only the admin's unlocked browser |
+| Agent key (ECDH P-256) | Private key in `/var/lib/pm-agent` on the machine. Public key on the server, confirmed by the admin through the fingerprint. | Only that machine's agent |
+| Agent bearer token | Hash on the server, token on the machine | Identifies the agent for polling. Grants **no** power to change anything. |
+
+### 5.2 Threat model
+
+| Threat | Mitigation |
+| --- | --- |
+| Server or database compromised: attacker tries to add an SSH key with sudo, or a new user | Agents accept only documents signed by the pinned admin key. The server has no signing key. |
+| Server compromised: attacker tries to read new passwords | The browser encrypts hashes to each agent's key. The server never has the plaintext, the hash, or the key to open it. |
+| Server swaps in its own agent key at enrollment | The admin confirms the fingerprint the machine prints before the machine is trusted. |
+| Replaying an older document (for example, to re-grant revoked sudo) | The agent rejects any generation ≤ the last applied one and any document for a different `host_id`. |
+| Server withholds an update (for example, a revocation never delivered) | **Not fully preventable.** The UI shows each machine's applied generation and highlights machines that are behind. |
+| Stolen agent token | The thief can see that machine's desired state (usernames, public keys) and send fake reports. They cannot change the machine. The token can be rotated, or the machine removed. |
+| Malicious document fields (command or path injection) | Strict validation, commands run as argument lists only, local allow and deny lists, UID range limits. |
+| Symlink attacks through user-writable home directories | SSH key files are written as the target user, with atomic rename. |
+| Admin's browser or vault compromised | Out of scope: that is the trust root. Mitigations are a strong master password and the auto-lock. |
+| Admin locks themselves out of a machine | The agent never touches unmanaged users (such as the machine's original admin account) or anything on the local deny-list. |
+
+### 5.3 Sign-in modes
+
+- **Password mode** (email + master password): every guarantee above holds.
+- **Platform (WorkflowHub) mode:** the server holds the vault key, and so could also reach the admin signing key. In that mode the protections against a compromised server **do not apply**. For this reason the feature is enabled in password mode only (decision Q1).
+
+---
+
+## 6. Ubuntu operations reference
+
+| Action | Command (run as an argument list, never a shell) |
+| --- | --- |
+| Create user | `useradd --create-home --shell <shell> --comment <gecos> <name>` |
+| Set password | `chpasswd -e` with `<name>:<hash>` on stdin |
+| Force change | `chage -d 0 <name>` |
+| Aging | `chage -M <max> -W <warn> <name>` |
+| Expiry | `chage -E <YYYY-MM-DD or -1> <name>` |
+| Lock / unlock | `usermod -L <name>` + `chage -E 0 <name>` / `usermod -U <name>` + restore expiry |
+| Groups (exact set) | `usermod -G <comma list> <name>` (`sudo` included when enabled) |
+| Managed group | `groupadd <name>` / `groupdel <name>` |
+| Delete | `pkill -KILL -u <name>` (optional), `userdel [--remove] <name>` |
+| Real state | `getent passwd`, `getent group`, `chage -l`, `passwd -S`, `authorized_keys` contents |
+
+---
+
+## 7. Test plan
+
+| Level | What | Tooling |
+| --- | --- | --- |
+| Unit (agent) | Signature, replay and `host_id` checks; validation rules; planning the difference between desired and real state; deny/allow lists; managed key block in `authorized_keys`. Uses a fake command runner. | pytest |
+| Unit (frontend) | SHA-512-crypt test vectors; seal/open round-trip; sign/verify; building documents | vitest |
+| Unit (server) | Enrollment token expiry and single use; generation must be exactly +1; signature check; audit entries cannot be changed; data isolated between accounts | pytest + Postgres |
+| Integration | The real agent inside `ubuntu:22.04` and `ubuntu:24.04` containers against a test server. Covers every FR-4 … FR-17 action, checked through `/etc/shadow`, `getent`, `chage -l`, and **real SSH logins** (key works; locked user denied; expired user denied). | pytest + Docker, in CI |
+| Security | Tampered, unsigned, replayed and wrong-host documents rejected. Attempts on `root` or UID < 1000 rejected. Symlinked `~/.ssh` not followed. Shell metacharacters in every field rejected. Fake agent key caught by the fingerprint step. | pytest (agent + server) |
+| Manual acceptance | On a real Ubuntu VM: enroll, create a sudo user, log in by password and by key, rotate the password, lock, delete. | Checklist in the release notes |
+
+Each test is tagged with the FR/NFR ID it covers, so coverage can be traced to the requirements.
+
+---
+
+## 8. Delivery plan (SDLC phases 3–6)
+
+Each milestone ends with passing CI, a demo on a real Ubuntu VM, and your sign-off before the next one starts.
+
+| Milestone | Scope | Requirements |
+| --- | --- | --- |
+| **M1: Machines & visibility** ✅ built, awaiting sign-off | Data model and migrations, audit log, admin signing key setup, enrollment with fingerprint confirmation, agent skeleton (polling, real-state reports), Machines and Activity pages (read-only) | FR-1–3, FR-18, NFR-4–5 |
+| **M2: Users & passwords** | Signed documents end to end; create, lock, unlock and delete users; shell; passwords (generate, save to vault, SHA-512-crypt, sealing); force change; rotation | FR-4–6, FR-12–13, FR-17 |
+| **M3: Access** | `sudo`, groups and managed groups, SSH keys, expiry and aging, local safety settings | FR-7–11, FR-20 |
+| **M4: Drift, adoption, release** | Drift detection and resolution, adopting existing users, bulk apply, `.deb` packaging in CI, operator docs | FR-14–16, FR-19 |
+
+**Deployment:** the server ships through the existing Docker/Caddy stack. The agent is installed with `sudo apt install ./pm-agent_<version>_all.deb`, followed by the enrollment command from the UI. Machines only need outbound HTTPS access to the app URL.
+
+**Maintenance:** offline-machine indicators, agent token rotation, agent upgrades by re-installing the `.deb`, and `pm-agent uninstall` (which leaves the managed users on the machine).
+
+---
+
+### 8.1 Milestone 1 implementation notes
+
+What was built, and where it differs in detail from the design above:
+
+| Area | Where | Notes |
+| --- | --- | --- |
+| Server | `backend/app/routers/hosts.py`, `routers/agent.py`, `fleet_crypto.py`, `audit.py` | Migration `20261128_8130ca273469` adds `admin_signing_keys`, `hosts`, `enrollment_tokens`, `host_reports` and `audit_events` with its append-only trigger. `host_states` arrives with signed documents in M2. Agent tokens start with `pma_`, enrollment tokens with `pme_`, which helps secret scanners. |
+| Agent | `agent/pm_agent/` | `pm-agent enroll`, `run` and `status`. Python 3.10+ standard library plus `python3-cryptography`. The HTTP client refuses redirects, so the agent token can never be forwarded to another host. Exit code 78 when the machine was removed (systemd does not restart-loop). |
+| Agent sandbox | `agent/packaging/pm-agent.service` | M1 only reads, so `/etc` and `/home` are read-only and the only capability is `CAP_DAC_READ_SEARCH` (to read `~/.ssh/authorized_keys`). M2 widens exactly what user management writes. |
+| Browser | `frontend/src/lib/fleet.ts`, `components/Machines.tsx`, `MachineDialog.tsx`, `AddMachineDialog.tsx`, `Activity.tsx` | The admin types or pastes the fingerprint the machine printed, rather than just looking at it. Every machine's trust signature is re-checked in the browser on each load, and a machine whose key changed is shown as **Key changed**. |
+| Enrollment | | The agent sends the admin fingerprint from its command. An honest server rejects a mismatch before using up the token, so a mistyped command leaves nothing behind. |
+| Tests | `backend/tests/test_hosts.py`, `agent/tests/`, `agent/e2e/`, `frontend/src/lib/fleet.test.ts` | Agent unit tests run inside `ubuntu:22.04` and `ubuntu:24.04` with Ubuntu's own Python packages. The end-to-end test runs the real server and the real agent (installed with `install.sh`) in both releases. Cross-language test vectors check that browser, server and agent agree on fingerprints and signature format. |
+
+## 9. Decisions
+
+Answered by the admin on 2026-11-28.
+
+| # | Question | Decision |
+| --- | --- | --- |
+| Q1 | Which sign-in modes get this feature? | **Password mode only** (email + master password). In platform (WorkflowHub) mode the server could forge changes ([Section 5.3](#53-sign-in-modes)), so the feature's API and UI are disabled there. |
+| Q2 | What happens on drift? | **Report and ask** (FR-16). The machine is never overwritten automatically. |
+| Q3 | Default local allow-list of groups | `sudo`, `docker`, `adm`, `users`, plus app-managed groups |
+| Q4 | Deleting a user | **Keep the home directory** by default |
+| Q5 | Number of machines and network access | *Not answered. Assumed:* up to about 500 machines, each with outbound HTTPS access to the app URL. |
+| Q6 | Typed-in passwords | **Allowed**, with a minimum of 12 characters and the strength check. Generated passwords stay the default. |

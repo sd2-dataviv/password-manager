@@ -1,7 +1,8 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Identity, Integer, String, Text, Uuid
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -78,3 +79,94 @@ class VaultItem(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="items")
+
+
+# --- Linux machine management (docs/linux-user-management.md) ---------------------------------
+
+
+class AdminSigningKey(Base):
+    """The admin's ECDSA P-256 key. Agents only accept changes signed by it."""
+
+    __tablename__ = "admin_signing_keys"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    # base64 DER SubjectPublicKeyInfo, used by the server to check signatures.
+    public_key: Mapped[str] = mapped_column(Text)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    # The private key (and a copy of the public key), encrypted in the browser with the vault key.
+    protected_private_key: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Host(Base):
+    """An Ubuntu machine whose agent has enrolled."""
+
+    __tablename__ = "hosts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    hostname: Mapped[str] = mapped_column(String(253))
+    os_name: Mapped[str] = mapped_column(String(64))
+    os_version: Mapped[str] = mapped_column(String(32))
+    agent_version: Mapped[str] = mapped_column(String(32))
+    # base64 DER SubjectPublicKeyInfo of the agent's ECDH P-256 key.
+    agent_public_key: Mapped[str] = mapped_column(Text)
+    agent_key_fingerprint: Mapped[str] = mapped_column(String(64))
+    # SHA-256 of the agent's bearer token.
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    # Set when the admin confirms the agent key fingerprint; signed with the admin key.
+    trust_signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trusted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    applied_generation: Mapped[int] = mapped_column(Integer, default=0)
+    enrolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
+
+    report: Mapped["HostReport | None"] = relationship(cascade="all, delete-orphan", passive_deletes=True)
+
+
+class EnrollmentToken(Base):
+    __tablename__ = "enrollment_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    # Display name the machine gets when it enrolls.
+    name: Mapped[str] = mapped_column(String(64))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    host_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("hosts.id", ondelete="SET NULL"), nullable=True)
+
+
+class HostReport(Base):
+    """The latest real state an agent reported."""
+
+    __tablename__ = "host_reports"
+
+    host_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("hosts.id", ondelete="CASCADE"), primary_key=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    applied_generation: Mapped[int] = mapped_column(Integer, default=0)
+    inventory: Mapped[dict] = mapped_column(JSONB)
+
+
+class AuditEvent(Base):
+    """Append-only: a database trigger rejects UPDATE and DELETE (see the migration)."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    # No cascade: an account with audit history cannot be deleted by accident.
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    actor: Mapped[str] = mapped_column(String(16))  # "admin" | "agent" | "system"
+    action: Mapped[str] = mapped_column(String(64))
+    # Plain columns, not foreign keys: entries outlive the machine they describe.
+    host_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    host_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(16), default="success")
+    details: Mapped[dict] = mapped_column(JSONB, default=dict)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ip: Mapped[str | None] = mapped_column(String(45), nullable=True)

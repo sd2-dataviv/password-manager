@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+# pm-agent launcher. -I (isolated mode) ignores PYTHON* environment variables and the
+# user's site-packages, so nothing outside /usr/lib/pm-agent can be imported as the agent.
+import sys
+
+sys.path.insert(0, "/usr/lib/pm-agent")
+
+from pm_agent.cli import main  # noqa: E402
+
+sys.exit(main())

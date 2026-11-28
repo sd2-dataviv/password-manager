@@ -29,6 +29,72 @@ export interface EncryptedItem {
   updated_at: string;
 }
 
+export interface SigningKeyRecord {
+  public_key: string;
+  fingerprint: string;
+  protected_private_key: string;
+  created_at: string;
+}
+
+export interface EnrollmentToken {
+  id: string;
+  name: string;
+  expires_at: string;
+  used_at: string | null;
+  host_id: string | null;
+}
+
+export interface HostInfo {
+  id: string;
+  name: string;
+  hostname: string;
+  os_name: string;
+  os_version: string;
+  agent_version: string;
+  agent_public_key: string;
+  agent_key_fingerprint: string;
+  trust_signature: string | null;
+  trusted_at: string | null;
+  applied_generation: number;
+  enrolled_at: string;
+  last_seen_at: string;
+  last_seen_ip: string | null;
+  online: boolean;
+  user_count: number | null;
+}
+
+export interface InventoryUser {
+  name: string;
+  uid: number;
+  gecos: string;
+  home: string;
+  shell: string;
+  groups: string[];
+  locked: boolean;
+  password_set: boolean;
+  account_expires: string | null;
+  password_max_days: number | null;
+  ssh_key_count: number | null;
+}
+
+export interface HostDetail extends HostInfo {
+  report: { received_at: string; applied_generation: number; inventory: { users: InventoryUser[] } } | null;
+}
+
+export interface AuditEvent {
+  id: number;
+  occurred_at: string;
+  actor: string;
+  action: string;
+  host_id: string | null;
+  host_name: string | null;
+  target: string | null;
+  outcome: string;
+  details: Record<string, unknown>;
+  request_id: string | null;
+  ip: string | null;
+}
+
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   body?: unknown;
@@ -126,6 +192,27 @@ export function createVaultApi(token: string, onUnauthorized: () => void) {
     updateItem: (id: string, data: string, revision: number) =>
       call<EncryptedItem>(`/api/vault/items/${id}`, { method: 'PUT', body: { data, revision } }),
     deleteItem: (id: string) => call<void>(`/api/vault/items/${id}`, { method: 'DELETE' }),
+
+    // Machine management (password mode only)
+    getSigningKey: () => call<SigningKeyRecord>('/api/signing-key'),
+    putSigningKey: (body: { public_key: string; protected_private_key: string }) =>
+      call<SigningKeyRecord>('/api/signing-key', { method: 'PUT', body }),
+    createEnrollmentToken: (name: string) =>
+      call<EnrollmentToken & { token: string }>('/api/hosts/enrollment-tokens', { method: 'POST', body: { name } }),
+    getEnrollmentToken: (id: string) => call<EnrollmentToken>(`/api/hosts/enrollment-tokens/${id}`),
+    listHosts: () => call<HostInfo[]>('/api/hosts'),
+    getHost: (id: string) => call<HostDetail>(`/api/hosts/${id}`),
+    trustHost: (id: string, signature: string) =>
+      call<HostInfo>(`/api/hosts/${id}/trust`, { method: 'POST', body: { signature } }),
+    removeHost: (id: string) => call<void>(`/api/hosts/${id}`, { method: 'DELETE' }),
+    listAudit: (params: { hostId?: string; before?: number; limit?: number } = {}) => {
+      const q = new URLSearchParams();
+      if (params.hostId) q.set('host_id', params.hostId);
+      if (params.before) q.set('before', String(params.before));
+      if (params.limit) q.set('limit', String(params.limit));
+      const qs = q.toString();
+      return call<AuditEvent[]>(`/api/audit${qs ? `?${qs}` : ''}`);
+    },
   };
 }
 

@@ -16,12 +16,21 @@ import {
   type LoginPayload,
   type VaultEntry,
 } from '../lib/vault';
+import { Activity } from './Activity';
 import { EntryDialog } from './EntryDialog';
 import { Icon, type IconName } from './Icon';
+import { Machines } from './Machines';
 import { SettingsDialog } from './SettingsDialog';
 import { useToast } from './Toast';
 
 type Filter = 'all' | 'favorites' | 'weak' | 'reused';
+type Section = 'logins' | 'machines' | 'activity';
+
+const SECTIONS: { key: Section; label: string; icon: IconName }[] = [
+  { key: 'logins', label: 'Logins', icon: 'key' },
+  { key: 'machines', label: 'Machines', icon: 'server' },
+  { key: 'activity', label: 'Activity', icon: 'activity' },
+];
 
 const FILTERS: { key: Filter; label: string }[] = [
   { key: 'all', label: 'All' },
@@ -47,6 +56,8 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
+  // Machine management needs the zero-knowledge signing key, so it is password mode only (decision Q1).
+  const [section, setSection] = useState<Section>('logins');
   const [editing, setEditing] = useState<VaultEntry | 'new' | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -91,14 +102,21 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (e.key === '/' && !editing && !settingsOpen && !/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) {
+      if (
+        e.key === '/' &&
+        section === 'logins' &&
+        !editing &&
+        !settingsOpen &&
+        !/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) &&
+        !document.querySelector('dialog[open]')
+      ) {
         e.preventDefault();
         searchRef.current?.focus();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editing, settingsOpen]);
+  }, [editing, settingsOpen, section]);
 
   const health = useMemo(() => analyzeEntries(entries), [entries]);
 
@@ -184,22 +202,28 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
             </span>
             <span className="brand-name">Vault</span>
           </div>
-          <div className="search">
-            <Icon name="search" />
-            <input
-              ref={searchRef}
-              type="search"
-              placeholder="Search logins"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              aria-label="Search logins"
-            />
-            <kbd>/</kbd>
-          </div>
+          {section === 'logins' ? (
+            <div className="search">
+              <Icon name="search" />
+              <input
+                ref={searchRef}
+                type="search"
+                placeholder="Search logins"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Search logins"
+              />
+              <kbd>/</kbd>
+            </div>
+          ) : (
+            <span className="spacer" />
+          )}
           <div className="topbar-actions">
-            <button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>
-              <Icon name="plus" /> <span className="hide-sm">New login</span>
-            </button>
+            {section === 'logins' && (
+              <button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>
+                <Icon name="plus" /> <span className="hide-sm">New login</span>
+              </button>
+            )}
             {!session.platform && (
               <>
                 <button
@@ -224,47 +248,68 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
             )}
           </div>
         </div>
-      </header>
-
-      <main className="content">
-        <div className="toolbar">
-          <div className="filters" role="tablist" aria-label="Filter logins">
-            {FILTERS.map(({ key, label }) => (
+        {!session.platform && (
+          <nav className="sections" aria-label="Sections">
+            {SECTIONS.map(({ key, label, icon }) => (
               <button
                 key={key}
                 type="button"
-                role="tab"
-                aria-selected={filter === key}
-                className={`filter${filter === key ? ' active' : ''}${
-                  (key === 'weak' || key === 'reused') && counts[key] > 0 ? ' attention' : ''
-                }`}
-                onClick={() => setFilter(key)}
+                className={`section-tab${section === key ? ' active' : ''}`}
+                aria-current={section === key ? 'page' : undefined}
+                onClick={() => setSection(key)}
               >
-                {label} <span className="count">{counts[key]}</span>
+                <Icon name={icon} /> {label}
               </button>
             ))}
-          </div>
-          <span className="account-email" title="Signed in as">
-            {session.account.email}
-          </span>
-        </div>
+          </nav>
+        )}
+      </header>
 
-        {loading ? (
-          <div className="empty">Decrypting your vault…</div>
-        ) : visible.length === 0 ? (
-          <EmptyState hasEntries={entries.length > 0} onAdd={() => setEditing('new')} />
-        ) : (
-          <ul className="entry-list">
-            {visible.map((entry) => (
-              <EntryRow
-                key={entry.id}
-                entry={entry}
-                health={health.get(entry.id)}
-                onOpen={() => setEditing(entry)}
-                onCopy={copy}
-              />
-            ))}
-          </ul>
+      <main className="content">
+        {section === 'machines' && <Machines api={api} vaultKey={session.vaultKey} onError={reportError} />}
+        {section === 'activity' && <Activity api={api} onError={reportError} />}
+        {section === 'logins' && (
+          <>
+            <div className="toolbar">
+              <div className="filters" role="tablist" aria-label="Filter logins">
+                {FILTERS.map(({ key, label }) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === key}
+                    className={`filter${filter === key ? ' active' : ''}${
+                      (key === 'weak' || key === 'reused') && counts[key] > 0 ? ' attention' : ''
+                    }`}
+                    onClick={() => setFilter(key)}
+                  >
+                    {label} <span className="count">{counts[key]}</span>
+                  </button>
+                ))}
+              </div>
+              <span className="account-email" title="Signed in as">
+                {session.account.email}
+              </span>
+            </div>
+
+            {loading ? (
+              <div className="empty">Decrypting your vault…</div>
+            ) : visible.length === 0 ? (
+              <EmptyState hasEntries={entries.length > 0} onAdd={() => setEditing('new')} />
+            ) : (
+              <ul className="entry-list">
+                {visible.map((entry) => (
+                  <EntryRow
+                    key={entry.id}
+                    entry={entry}
+                    health={health.get(entry.id)}
+                    onOpen={() => setEditing(entry)}
+                    onCopy={copy}
+                  />
+                ))}
+              </ul>
+            )}
+          </>
         )}
       </main>
 

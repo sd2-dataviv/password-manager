@@ -61,6 +61,14 @@ class Settings(BaseSettings):
     default_kdf_iterations: int = 600_000
     max_items_per_user: int = 10_000
 
+    # --- Linux machine management (password mode only) ---
+    enrollment_token_minutes: int = 60
+    max_hosts_per_user: int = 1_000
+    agent_poll_seconds: int = 30  # sent to agents at enrollment
+    agent_offline_after_seconds: int = 120  # no check-in for this long = offline
+    agent_requests_per_minute: int = 30  # per machine
+    enrollments_per_hour: int = 30  # per client IP
+
     # --- Operations ---
     log_level: str = "INFO"
     log_json: bool | None = None  # defaults to JSON in production

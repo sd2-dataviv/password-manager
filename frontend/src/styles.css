@@ -931,6 +931,243 @@ textarea:focus {
   word-break: break-all;
 }
 
+/* ---------- Sections (Logins / Machines / Activity) ---------- */
+
+.sections {
+  display: flex;
+  gap: 4px;
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 0 16px;
+  overflow-x: auto;
+}
+
+.section-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.section-tab .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.section-tab:hover {
+  color: var(--text);
+}
+
+.section-tab.active {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+}
+
+/* ---------- Machines ---------- */
+
+code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  font: 0.92em var(--mono);
+}
+
+.badge-ok {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+
+.badge-muted {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.badge-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.machine-avatar {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.machine-avatar .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.machine-avatar.online {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+
+.machine-badges {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.steps {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding-left: 20px;
+  font-size: 14px;
+}
+
+.steps li::marker {
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.command {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 8px 4px 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.command code {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+  background: none;
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-all;
+  user-select: all;
+}
+
+.spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.data-table th,
+.data-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.data-table th {
+  background: var(--surface-2);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.data-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.user-cell {
+  display: grid;
+  gap: 2px;
+}
+
+.activity-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.activity-list li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.activity-list li:last-child {
+  border-bottom: 0;
+}
+
+.activity-list.compact li {
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
+.activity-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.activity-list time {
+  flex: none;
+}
+
+.load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.select {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.spaced-below {
+  margin-bottom: 12px;
+}
+
+.spaced-above {
+  margin-top: 8px;
+}
+
 /* ---------- Toast ---------- */
 
 .toast-region {
@@ -984,8 +1221,12 @@ textarea:focus {
     padding: 10px;
   }
 
-  .entry-badges {
+  .entry-badges:not(.machine-badges) {
     display: none;
+  }
+
+  .section-tab {
+    padding: 0 10px;
   }
 
   .auth-card {

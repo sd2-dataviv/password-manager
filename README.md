@@ -14,6 +14,7 @@ It uses **zero-knowledge** encryption. Every credential is encrypted in the brow
 - Auto-lock after 15 minutes of inactivity. Reloading the page also locks the vault, because keys exist only in memory.
 - Change master password. This re-wraps the vault key and signs out other devices.
 - Dark mode, keyboard shortcut (`/` to search), responsive layout
+- **Ubuntu machine management** (in progress): enroll Ubuntu 22.04/24.04 machines and see their local users. Creating users and managing passwords, `sudo`, groups, SSH keys and expiry follow in later milestones. See [Managing Ubuntu machines](#managing-ubuntu-machines).
 
 ## Security design
 
@@ -55,8 +56,15 @@ backend/
   app/routers/              auth + encrypted vault CRUD
   migrations/               Alembic migrations
   tests/                    pytest suite (schema built through the migrations)
+agent/                      pm-agent, installed on each managed Ubuntu machine
+  pm_agent/                 enroll / run / status (Python stdlib + python3-cryptography)
+  packaging/                launcher, hardened systemd unit, default agent.conf
+  install.sh                installs from a checkout (a .deb follows in milestone 4)
+  tests/  e2e/              unit tests (run in Ubuntu containers), real server + agent end-to-end
+docs/linux-user-management.md   requirements, design, threat model and milestones
 frontend/
   src/lib/crypto.ts         all client-side cryptography (Web Crypto API)
+  src/lib/fleet.ts          admin signing key, machine fingerprints and trust signatures
   src/lib/session.ts        register / unlock / change-password flows
   src/components/           UI
 ```
@@ -157,6 +165,29 @@ You must terminate TLS in front of the app. Browsers only allow Web Crypto on HT
 
 - **Schema changes:** edit `app/models.py`, then run `alembic revision --autogenerate -m "describe change"`. Review the generated file and commit it. The test suite fails if models and migrations drift apart.
 
+## Managing Ubuntu machines
+
+Available in email + master password mode only. In WorkflowHub mode the server holds the keys, so the feature is disabled there. The design is in [docs/linux-user-management.md](docs/linux-user-management.md).
+
+A small agent runs on each machine. It connects **out** to the app over HTTPS, so no ports are opened on the machine. Changes are signed in your browser with a key kept in your encrypted vault, and the agent only accepts changes signed with that key, so even a compromised server cannot change your machines.
+
+**Milestone 1 (current):** enroll machines, confirm their keys, and see their local users and an audit log. Users can't be changed yet.
+
+1. In the app, open **Machines**, choose **Create signing key** (needed once), then **Add machine**.
+2. On the Ubuntu machine, copy this repository's `agent/` folder and run `sudo ./install.sh`.
+3. Run the `sudo pm-agent enroll …` command the app shows. It works once and expires after an hour.
+4. Type the **agent key fingerprint** the command printed into the app. This works like accepting an SSH host key.
+5. Start the agent: `sudo systemctl enable --now pm-agent`. Its logs are in `journalctl -u pm-agent`.
+
+Local settings, such as which groups and shells the app may use and which users it must never touch, are in `/etc/pm-agent/agent.conf` on each machine. To test against a development server over plain `http://`, set `allow_insecure_http = true` there.
+
+Agent checks:
+
+```bash
+docker build -f agent/tests/Dockerfile --build-arg UBUNTU=24.04 -t pm-agent-test agent && docker run --rm pm-agent-test
+cd backend && PM_E2E=1 PM_E2E_UBUNTU=24.04 python -m pytest ../agent/e2e   # real server + agent (uses its own vault_e2e DB)
+```
+
 ## Configuration reference
 
 All settings are environment variables with the `PM_` prefix. See [backend/app/config.py](backend/app/config.py) and [backend/.env.example](backend/.env.example).
@@ -174,6 +205,9 @@ All settings are environment variables with the `PM_` prefix. See [backend/app/c
 | `PM_LOG_LEVEL` / `PM_LOG_JSON` | `INFO` / auto | Logging |
 | `PM_AUTH_MODE` | `password` | `platform` replaces the login with WorkflowHub sign-in (see below) |
 | `PM_ALLOW_ANY_HOST` | `false` | Allow `PM_TRUSTED_HOSTS=["*"]` in production, for hosts whose proxy picks the hostname |
+| `PM_ENROLLMENT_TOKEN_MINUTES` | `60` | How long an *Add machine* command stays valid |
+| `PM_AGENT_OFFLINE_AFTER_SECONDS` | `120` | A machine with no check-in for this long shows as offline |
+| `PM_AGENT_REQUESTS_PER_MINUTE` / `PM_ENROLLMENTS_PER_HOUR` | `30` / `30` | Per-machine and per-IP limits for the agent API |
 
 ## WorkflowHub deployment
 

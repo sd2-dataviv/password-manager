@@ -1,4 +1,4 @@
-"""Periodic housekeeping: purge expired sessions and stale rate-limit counters.
+"""Periodic housekeeping: purge expired sessions, enrollment tokens and stale rate-limit counters.
 
 Runs in every worker; the deletes are idempotent, so concurrent runs are harmless.
 """
@@ -11,7 +11,7 @@ from sqlalchemy import delete, or_
 
 from .config import Settings
 from .db import SessionLocal
-from .models import AuthSession, RateLimitBucket, utcnow
+from .models import AuthSession, EnrollmentToken, RateLimitBucket, utcnow
 
 log = logging.getLogger("password_manager.maintenance")
 
@@ -26,6 +26,8 @@ def purge_expired(settings: Settings) -> tuple[int, int]:
         buckets = db.execute(
             delete(RateLimitBucket).where(RateLimitBucket.window_start < now - timedelta(days=1))
         ).rowcount
+        # Used tokens stay a day as a record of which token enrolled which machine.
+        db.execute(delete(EnrollmentToken).where(EnrollmentToken.expires_at < now - timedelta(days=1)))
         db.commit()
     return sessions, buckets
 
