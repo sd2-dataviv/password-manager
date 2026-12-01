@@ -77,6 +77,11 @@ class VaultItem(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Platform mode: an admin gave this password to the user (their email at the time). The user
+    # can read it but not change or delete it.
+    assigned_by: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    # What an assigned password belongs to, so it is kept up to date ("machine:<host id>:<user>").
+    assigned_ref: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
 
     user: Mapped[User] = relationship(back_populates="items")
 
@@ -93,8 +98,12 @@ class AdminSigningKey(Base):
     # base64 DER SubjectPublicKeyInfo, used by the server to check signatures.
     public_key: Mapped[str] = mapped_column(Text)
     fingerprint: Mapped[str] = mapped_column(String(64))
-    # The private key (and a copy of the public key), encrypted in the browser with the vault key.
+    # The private key (and a copy of the public key), encrypted in the browser: with the vault key in
+    # password mode, or with a key from the admins' signing passphrase in platform mode.
     protected_private_key: Mapped[str] = mapped_column(Text)
+    # Platform mode: PBKDF2-SHA256 parameters for the signing passphrase (NULL: the vault key).
+    kdf_salt: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    kdf_iterations: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -184,6 +193,8 @@ class AuditEvent(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     actor: Mapped[str] = mapped_column(String(16))  # "admin" | "agent" | "system"
+    # Which admin, by email (platform mode has several).
+    actor_email: Mapped[str | None] = mapped_column(String(254), nullable=True)
     action: Mapped[str] = mapped_column(String(64))
     # Plain columns, not foreign keys: entries outlive the machine they describe.
     host_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)

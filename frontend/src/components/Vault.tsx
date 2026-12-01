@@ -1,37 +1,47 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ApiError, createVaultApi, type Account } from '../lib/api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ApiError, createVaultApi, type Account, type Role } from '../lib/api';
+import { createAssigner } from '../lib/assign';
 import { CLIPBOARD_CLEAR_MS, copySecret } from '../lib/clipboard';
+import type { AdminSigningKey } from '../lib/fleet';
 import type { UnlockedSession } from '../lib/session';
 import { useIdleLock } from '../lib/useIdleLock';
 import {
   analyzeEntries,
   decryptItems,
-  displayDomain,
   encryptEntry,
   isWeak,
-  safeHref,
   toEntry,
-  type EntryHealth,
   type LoginFields,
   type LoginPayload,
   type VaultEntry,
 } from '../lib/vault';
 import { Activity } from './Activity';
+import { AssignContext } from './AssignContext';
 import { EntryDialog } from './EntryDialog';
+import { EntryRow } from './EntryRow';
 import { Icon, type IconName } from './Icon';
 import { Machines } from './Machines';
 import { SettingsDialog } from './SettingsDialog';
 import { useToast } from './Toast';
 import type { MachineLogin } from './UserDialog';
+import { Users } from './Users';
 
 type Filter = 'all' | 'favorites' | 'weak' | 'reused';
-type Section = 'logins' | 'machines' | 'activity';
+type Section = 'logins' | 'users' | 'machines' | 'activity';
 
-const SECTIONS: { key: Section; label: string; icon: IconName }[] = [
-  { key: 'logins', label: 'Logins', icon: 'key' },
-  { key: 'machines', label: 'Machines', icon: 'server' },
-  { key: 'activity', label: 'Activity', icon: 'activity' },
-];
+const SECTION_INFO: Record<Section, { label: string; icon: IconName }> = {
+  logins: { label: 'Logins', icon: 'key' },
+  users: { label: 'Users', icon: 'user' },
+  machines: { label: 'Machines', icon: 'server' },
+  activity: { label: 'Activity', icon: 'activity' },
+};
+
+/** Password mode: everything is the account's own. Platform mode: admins see everyone (app/roles.py). */
+const SECTIONS_BY_ROLE: Record<Role, Section[]> = {
+  owner: ['logins', 'machines', 'activity'],
+  admin: ['logins', 'users', 'machines', 'activity'],
+  user: ['logins'],
+};
 
 const FILTERS: { key: Filter; label: string }[] = [
   { key: 'all', label: 'All' },
@@ -44,12 +54,17 @@ interface VaultProps {
   session: UnlockedSession;
   onLock: (message?: string, options?: { remote?: boolean }) => void;
   onAccountChange: (account: Account) => void;
+  /** Platform mode without WorkflowHub's gate: end this session (with the gate, it would sign straight back in). */
+  onSignOut?: () => void;
 }
 
-export function Vault({ session, onLock, onAccountChange }: VaultProps) {
+export function Vault({ session, onLock, onAccountChange, onSignOut }: VaultProps) {
   const notify = useToast();
   const api = useMemo(
-    () => createVaultApi(session.token, () => onLock('Your session expired. Unlock your vault to continue.', { remote: false })),
+    () =>
+      createVaultApi(session.token, () =>
+        onLock('Your session expired. Unlock your vault to continue.', { remote: false }),
+      ),
     [session.token, onLock],
   );
 
@@ -57,8 +72,11 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
-  // Machine management needs the zero-knowledge signing key, so it is password mode only (decision Q1).
+  const sections = SECTIONS_BY_ROLE[session.role];
   const [section, setSection] = useState<Section>('logins');
+  // Unlocked once per session (platform mode asks for the admins' signing passphrase).
+  const [signingKey, setSigningKey] = useState<AdminSigningKey | null>(null);
+  const assigner = useMemo(() => (session.role === 'admin' ? createAssigner(api) : null), [session.role, api]);
   const [editing, setEditing] = useState<VaultEntry | 'new' | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -144,8 +162,7 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
       })
       .sort(
         (a, b) =>
-          Number(b.favorite) - Number(a.favorite) ||
-          a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }),
+          Number(b.favorite) - Number(a.favorite) || a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }),
       );
   }, [entries, health, filter, query]);
 
@@ -188,7 +205,7 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
   /** Create or update the login for a machine user; returns a function that undoes it. */
   async function saveMachinePassword(login: MachineLogin): Promise<() => Promise<void>> {
     const now = new Date().toISOString();
-    const existing = entries.find((e) => e.title === login.title && e.username === login.username);
+    const existing = entries.find((e) => e.title === login.title && e.username === login.username && !e.assignedBy);
     if (existing) {
       const { id, revision: _revision, createdAt: _createdAt, updatedAt: _updatedAt, ...previous } = existing;
       const payload: LoginPayload = { ...previous, password: login.password, passwordChangedAt: now };
@@ -271,11 +288,16 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
                 </button>
               </>
             )}
+            {session.platform && onSignOut && (
+              <button type="button" className="icon-btn" onClick={onSignOut} aria-label="Sign out" title="Sign out">
+                <Icon name="logout" />
+              </button>
+            )}
           </div>
         </div>
-        {!session.platform && (
+        {sections.length > 1 && (
           <nav className="sections" aria-label="Sections">
-            {SECTIONS.map(({ key, label, icon }) => (
+            {sections.map((key) => (
               <button
                 key={key}
                 type="button"
@@ -283,7 +305,7 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
                 aria-current={section === key ? 'page' : undefined}
                 onClick={() => setSection(key)}
               >
-                <Icon name={icon} /> {label}
+                <Icon name={SECTION_INFO[key].icon} /> {SECTION_INFO[key].label}
               </button>
             ))}
           </nav>
@@ -291,15 +313,21 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
       </header>
 
       <main className="content">
-        {section === 'machines' && (
-          <Machines
-            api={api}
-            vaultKey={session.vaultKey}
-            onError={reportError}
-            onSavePassword={saveMachinePassword}
-          />
-        )}
-        {section === 'activity' && <Activity api={api} onError={reportError} />}
+        <AssignContext.Provider value={assigner}>
+          {section === 'machines' && (
+            <Machines
+              api={api}
+              vaultKey={session.vaultKey}
+              passphrase={session.platform}
+              unlockedKey={signingKey}
+              onUnlocked={setSigningKey}
+              onError={reportError}
+              onSavePassword={saveMachinePassword}
+            />
+          )}
+        </AssignContext.Provider>
+        {section === 'users' && <Users api={api} onError={reportError} onCopy={copy} />}
+        {section === 'activity' && <Activity api={api} onError={reportError} showActor={session.platform} />}
         {section === 'logins' && (
           <>
             <div className="toolbar">
@@ -323,6 +351,12 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
                 {session.account.email}
               </span>
             </div>
+            {session.platform && (
+              <p className="meta spaced-below">
+                The admins of this app can see and change the passwords saved here. Passwords marked “From admin” were
+                given to you and are read-only.
+              </p>
+            )}
 
             {loading ? (
               <div className="empty">Decrypting your vault…</div>
@@ -352,6 +386,11 @@ export function Vault({ session, onLock, onAccountChange }: VaultProps) {
           onDelete={deleteEntry}
           onCopy={copy}
           onClose={() => setEditing(null)}
+          readOnly={
+            editing !== 'new' && editing.assignedBy
+              ? `Given to you by ${editing.assignedBy}. You can read and copy it; only an admin can change it.`
+              : undefined
+          }
         />
       )}
 
@@ -385,82 +424,5 @@ function EmptyState({ hasEntries, onAdd }: { hasEntries: boolean; onAdd: () => v
         <Icon name="plus" /> Add a login
       </button>
     </div>
-  );
-}
-
-function avatarHue(text: string): number {
-  let hash = 0;
-  for (const ch of text) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
-  return Math.abs(hash) % 360;
-}
-
-interface EntryRowProps {
-  entry: VaultEntry;
-  health: EntryHealth | undefined;
-  onOpen: () => void;
-  onCopy: (text: string, label: string) => void;
-}
-
-function EntryRow({ entry, health, onOpen, onCopy }: EntryRowProps) {
-  const href = safeHref(entry.url);
-  const domain = displayDomain(entry.url);
-  const subtitle = [entry.username, domain].filter(Boolean).join(' · ') || 'No username';
-
-  const action = (icon: IconName, label: string, onClick: () => void) => (
-    <button
-      type="button"
-      className="icon-btn"
-      aria-label={label}
-      title={label}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-    >
-      <Icon name={icon} />
-    </button>
-  );
-
-  return (
-    <li
-      className="entry"
-      tabIndex={0}
-      onClick={onOpen}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' && e.target === e.currentTarget) onOpen();
-      }}
-    >
-      <span className="avatar" style={{ '--hue': avatarHue(entry.title) } as CSSProperties} aria-hidden="true">
-        {[...entry.title][0]?.toUpperCase() ?? '?'}
-      </span>
-      <div className="entry-main">
-        <div className="entry-title">
-          <span className="truncate">{entry.title}</span>
-          {entry.favorite && <Icon name="star" className="fav" />}
-        </div>
-        <div className="entry-sub truncate">{subtitle}</div>
-      </div>
-      <div className="entry-badges">
-        {isWeak(health) && <span className="badge badge-warn">Weak</span>}
-        {health?.reused && <span className="badge badge-danger">Reused</span>}
-      </div>
-      <div className="entry-actions">
-        {entry.username && action('user', `Copy username for ${entry.title}`, () => onCopy(entry.username, 'Username'))}
-        {entry.password && action('key', `Copy password for ${entry.title}`, () => onCopy(entry.password, 'Password'))}
-        {href && (
-          <a
-            className="icon-btn"
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`Open ${domain}`}
-            title={`Open ${domain}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <Icon name="external" />
-          </a>
-        )}
-      </div>
-    </li>
   );
 }

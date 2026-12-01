@@ -16,6 +16,7 @@ def record(
     user_id: uuid.UUID,
     actor: str,
     action: str,
+    actor_email: str | None = None,
     host: Host | None = None,
     target: str | None = None,
     outcome: str = "success",
@@ -26,6 +27,7 @@ def record(
     event = AuditEvent(
         user_id=user_id,
         actor=actor,
+        actor_email=actor_email,
         action=action,
         host_id=host.id if host else None,
         host_name=host.name if host else None,

@@ -1,12 +1,14 @@
 /**
  * Machine management cryptography (docs/linux-user-management.md, section 5).
  *
- * The admin signing key (ECDSA P-256) is created here and stored encrypted with the vault key,
- * so only this unlocked browser can use it. Agents pin its fingerprint at enrollment and will
- * only accept changes signed with it. The server only verifies signatures; it can't make them.
+ * The admin signing key (ECDSA P-256) is created here and stored encrypted: with the vault key in
+ * password mode, so only this unlocked browser can use it; in platform mode, where the server holds
+ * every vault key, with a key from the admins' signing passphrase instead. Agents pin its
+ * fingerprint at enrollment and will only accept changes signed with it. The server only
+ * verifies signatures; it can't make them.
  */
-import { ApiError, type HostInfo, type SigningKeyRecord } from './api';
-import { decryptJson, encryptJson } from './crypto';
+import { ApiError, type HostInfo, type SigningKeyRecord, type SigningKeyUpload } from './api';
+import { decryptJson, DEFAULT_KDF_ITERATIONS, derivePassphraseKey, encryptJson, newSalt } from './crypto';
 import { b64decode, b64encode } from './encoding';
 
 const subtle = globalThis.crypto.subtle;
@@ -32,8 +34,24 @@ interface SigningKeySecret {
 
 export interface SigningKeyStore {
   getSigningKey: () => Promise<SigningKeyRecord>;
-  putSigningKey: (body: { public_key: string; protected_private_key: string }) => Promise<SigningKeyRecord>;
+  putSigningKey: (body: SigningKeyUpload) => Promise<SigningKeyRecord>;
 }
+
+/** What encrypts the signing key: the vault key, or a key from a passphrase (with its KDF settings). */
+export interface KeyProtection {
+  key: CryptoKey;
+  kdf?: { salt: string; iterations: number };
+}
+
+/** Platform mode: a new passphrase, with a fresh salt. */
+export async function passphraseProtection(passphrase: string): Promise<KeyProtection> {
+  const salt = newSalt();
+  const iterations = DEFAULT_KDF_ITERATIONS;
+  return { key: await derivePassphraseKey(passphrase, salt, iterations), kdf: { salt, iterations } };
+}
+
+/** True when the stored key is protected by the signing passphrase (platform mode). */
+export const needsPassphrase = (record: SigningKeyRecord) => Boolean(record.kdf_salt && record.kdf_iterations);
 
 /** SSH-style fingerprint: SHA256:<unpadded base64 of SHA-256(DER SPKI)>. Same as the server and agent. */
 export async function fingerprint(spkiB64: string): Promise<string> {
@@ -75,20 +93,27 @@ async function unlock(secret: SigningKeySecret): Promise<AdminSigningKey> {
   return key;
 }
 
-/** Load and decrypt the admin signing key, or null if none was created yet. */
-export async function loadSigningKey(api: SigningKeyStore, vaultKey: CryptoKey): Promise<AdminSigningKey | null> {
-  let record: SigningKeyRecord;
+/** The stored signing key, still encrypted, or null if none was created yet. */
+export async function fetchSigningKey(api: SigningKeyStore): Promise<SigningKeyRecord | null> {
   try {
-    record = await api.getSigningKey();
+    return await api.getSigningKey();
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) return null;
     throw err;
   }
+}
+
+/** Decrypt a stored signing key with the key that protects it. */
+export async function openSigningKey(
+  record: SigningKeyRecord,
+  protectingKey: CryptoKey,
+  wrongKey = 'Your signing key could not be decrypted. The account data may be corrupted.',
+): Promise<AdminSigningKey> {
   let secret: SigningKeySecret;
   try {
-    secret = await decryptJson<SigningKeySecret>(vaultKey, record.protected_private_key, SIGNING_KEY_AAD);
+    secret = await decryptJson<SigningKeySecret>(protectingKey, record.protected_private_key, SIGNING_KEY_AAD);
   } catch {
-    throw new Error('Your signing key could not be decrypted. The account data may be corrupted.');
+    throw new Error(wrongKey);
   }
   if (secret.spki !== record.public_key) {
     throw new Error(
@@ -99,8 +124,28 @@ export async function loadSigningKey(api: SigningKeyStore, vaultKey: CryptoKey):
   return unlock(secret);
 }
 
-/** Create the admin signing key (once per account) and store it encrypted. */
-export async function createSigningKey(api: SigningKeyStore, vaultKey: CryptoKey): Promise<AdminSigningKey> {
+/** Password mode: load and decrypt the admin signing key, or null if none was created yet. */
+export async function loadSigningKey(api: SigningKeyStore, vaultKey: CryptoKey): Promise<AdminSigningKey | null> {
+  const record = await fetchSigningKey(api);
+  return record && openSigningKey(record, vaultKey);
+}
+
+/** Platform mode: unlock the shared signing key with the admins' passphrase. */
+export async function unlockWithPassphrase(record: SigningKeyRecord, passphrase: string): Promise<AdminSigningKey> {
+  if (!record.kdf_salt || !record.kdf_iterations) throw new Error('This signing key is not protected by a passphrase.');
+  const key = await derivePassphraseKey(passphrase, record.kdf_salt, record.kdf_iterations);
+  return openSigningKey(record, key, 'Wrong passphrase.');
+}
+
+/**
+ * Create the admin signing key (once per account, or once for all admins in platform mode) and
+ * store it encrypted with `protection` (the vault key, or see passphraseProtection).
+ */
+export async function createSigningKey(
+  api: SigningKeyStore,
+  protection: CryptoKey | KeyProtection,
+): Promise<AdminSigningKey> {
+  const { key: protectingKey, kdf }: KeyProtection = 'key' in protection ? protection : { key: protection };
   const pair = await subtle.generateKey(ECDSA, true, ['sign', 'verify']);
   const secret: SigningKeySecret = {
     v: 1,
@@ -110,12 +155,15 @@ export async function createSigningKey(api: SigningKeyStore, vaultKey: CryptoKey
   try {
     await api.putSigningKey({
       public_key: secret.spki,
-      protected_private_key: await encryptJson(vaultKey, secret, SIGNING_KEY_AAD),
+      protected_private_key: await encryptJson(protectingKey, secret, SIGNING_KEY_AAD),
+      ...(kdf ? { kdf_salt: kdf.salt, kdf_iterations: kdf.iterations } : {}),
     });
   } catch (err) {
-    // Another tab or device created one first: use that.
     if (err instanceof ApiError && err.status === 409) {
-      const existing = await loadSigningKey(api, vaultKey);
+      // Another admin chose a passphrase first: theirs is the one to use.
+      if (kdf) throw new Error('Another admin has just set up the signing key. Unlock it with their passphrase.');
+      // Another tab or device created one first: use that.
+      const existing = await loadSigningKey(api, protectingKey);
       if (existing) return existing;
     }
     throw err;

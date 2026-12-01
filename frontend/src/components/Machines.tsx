@@ -1,11 +1,24 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { HostInfo, VaultApi } from '../lib/api';
-import { checkHostTrust, createSigningKey, loadSigningKey, type AdminSigningKey, type HostTrust } from '../lib/fleet';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import type { HostInfo, SigningKeyRecord, VaultApi } from '../lib/api';
+import {
+  checkHostTrust,
+  createSigningKey,
+  fetchSigningKey,
+  needsPassphrase,
+  openSigningKey,
+  passphraseProtection,
+  unlockWithPassphrase,
+  type AdminSigningKey,
+  type HostTrust,
+} from '../lib/fleet';
 import { formatRelative } from '../lib/format';
+import { MIN_MASTER_PASSWORD_LENGTH } from '../lib/session';
 import { AddMachineDialog } from './AddMachineDialog';
 import { BulkUserDialog } from './BulkUserDialog';
 import { Icon } from './Icon';
 import { MachinePage } from './MachinePage';
+import { PasswordField } from './PasswordField';
+import { StrengthMeter } from './StrengthMeter';
 import { useToast } from './Toast';
 import type { SavePassword } from './UserDialog';
 
@@ -14,20 +27,40 @@ const REFRESH_MS = 15_000;
 type KeyState =
   | { status: 'loading' }
   | { status: 'none' }
+  /** Platform mode: the shared key is protected by the admins' passphrase. */
+  | { status: 'locked'; record: SigningKeyRecord }
   | { status: 'ready'; key: AdminSigningKey }
   | { status: 'error'; message: string };
 
 interface MachinesProps {
   api: VaultApi;
   vaultKey: CryptoKey;
+  /**
+   * Platform mode: the server holds every vault key, so the signing key is protected by a
+   * passphrase that only admins know (and that never leaves the browser) instead.
+   */
+  passphrase: boolean;
+  /** The key unlocked earlier in this session, so the passphrase isn't asked for again. */
+  unlockedKey: AdminSigningKey | null;
+  onUnlocked: (key: AdminSigningKey) => void;
   onError: (err: unknown) => void;
   /** Saves a machine user's password in the vault (shared with the Logins list). */
   onSavePassword: SavePassword;
 }
 
-export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesProps) {
+export function Machines({
+  api,
+  vaultKey,
+  passphrase,
+  unlockedKey,
+  onUnlocked,
+  onError,
+  onSavePassword,
+}: MachinesProps) {
   const notify = useToast();
-  const [keyState, setKeyState] = useState<KeyState>({ status: 'loading' });
+  const [keyState, setKeyState] = useState<KeyState>(() =>
+    unlockedKey ? { status: 'ready', key: unlockedKey } : { status: 'loading' },
+  );
   const [creating, setCreating] = useState(false);
   const [hosts, setHosts] = useState<HostInfo[] | null>(null);
   const [trust, setTrust] = useState<Map<string, HostTrust>>(new Map());
@@ -36,9 +69,18 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
   const [openId, setOpenId] = useState<string | null>(null);
 
   useEffect(() => {
+    if (unlockedKey) return;
     let cancelled = false;
-    loadSigningKey(api, vaultKey).then(
-      (key) => !cancelled && setKeyState(key ? { status: 'ready', key } : { status: 'none' }),
+    (async (): Promise<KeyState> => {
+      const record = await fetchSigningKey(api);
+      if (!record) return { status: 'none' };
+      if (passphrase) {
+        if (needsPassphrase(record)) return { status: 'locked', record };
+        return { status: 'error', message: 'The signing key is not protected by a passphrase. Check the server.' };
+      }
+      return { status: 'ready', key: await openSigningKey(record, vaultKey) };
+    })().then(
+      (state) => !cancelled && setKeyState(state),
       (err: unknown) =>
         !cancelled &&
         setKeyState({ status: 'error', message: err instanceof Error ? err.message : 'Could not load your key.' }),
@@ -46,23 +88,25 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
     return () => {
       cancelled = true;
     };
-  }, [api, vaultKey]);
+  }, [api, vaultKey, passphrase, unlockedKey]);
 
-  const ready = keyState.status === 'ready';
+  const signingKey = keyState.status === 'ready' ? keyState.key : null;
+  useEffect(() => {
+    if (signingKey) onUnlocked(signingKey);
+  }, [signingKey, onUnlocked]);
 
   const refresh = useCallback(() => {
     api.listHosts().then(setHosts, onError);
   }, [api, onError]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!signingKey) return;
     refresh();
     const timer = window.setInterval(refresh, REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [ready, refresh]);
+  }, [signingKey, refresh]);
 
   // Check each machine's signed key here rather than trusting the server's word for it.
-  const signingKey = keyState.status === 'ready' ? keyState.key : null;
   useEffect(() => {
     if (!signingKey || !hosts) return;
     let cancelled = false;
@@ -74,12 +118,16 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
     };
   }, [hosts, signingKey]);
 
-  async function setUp() {
+  async function setUp(newPassphrase?: string) {
     setCreating(true);
     try {
-      setKeyState({ status: 'ready', key: await createSigningKey(api, vaultKey) });
+      const protection = newPassphrase ? await passphraseProtection(newPassphrase) : vaultKey;
+      setKeyState({ status: 'ready', key: await createSigningKey(api, protection) });
     } catch (err) {
       onError(err);
+      // Someone else may have set it up in the meantime: show the unlock form for theirs.
+      const record = await fetchSigningKey(api).catch(() => null);
+      if (record && needsPassphrase(record)) setKeyState({ status: 'locked', record });
     } finally {
       setCreating(false);
     }
@@ -93,6 +141,9 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
       </p>
     );
   }
+  if (keyState.status === 'locked') {
+    return <UnlockSigningKey record={keyState.record} onUnlocked={(key) => setKeyState({ status: 'ready', key })} />;
+  }
   if (keyState.status === 'none') {
     return (
       <div className="empty">
@@ -104,13 +155,19 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
           Create, lock and remove local users, and control their passwords and access, from here. A small agent on each
           machine applies the changes.
         </p>
-        <p>
-          First, create your signing key. It's stored encrypted in your vault, and machines only accept changes signed
-          with it, so not even the server can change them.
-        </p>
-        <button type="button" className="btn btn-primary" onClick={setUp} disabled={creating}>
-          <Icon name="key" /> {creating ? 'Creating…' : 'Create signing key'}
-        </button>
+        {passphrase ? (
+          <CreatePassphrase busy={creating} onCreate={(p) => setUp(p)} />
+        ) : (
+          <>
+            <p>
+              First, create your signing key. It's stored encrypted in your vault, and machines only accept changes
+              signed with it, so not even the server can change them.
+            </p>
+            <button type="button" className="btn btn-primary" onClick={() => setUp()} disabled={creating}>
+              <Icon name="key" /> {creating ? 'Creating…' : 'Create signing key'}
+            </button>
+          </>
+        )}
       </div>
     );
   }
@@ -141,7 +198,7 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
     <>
       <div className="toolbar">
         <p className="meta" title="Machines pin this key when they enroll">
-          Your signing key: <span className="mono">{key.fingerprint}</span>
+          {passphrase ? 'Admins’ signing key' : 'Your signing key'}: <span className="mono">{key.fingerprint}</span>
         </p>
         <div className="actions">
           {hosts && hosts.length > 1 && (
@@ -242,5 +299,110 @@ function MachineRow({ host, trust, onOpen }: { host: HostInfo; trust: HostTrust 
         )}
       </div>
     </li>
+  );
+}
+
+/** Platform mode, first admin: choose the passphrase that protects the shared signing key. */
+function CreatePassphrase({ busy, onCreate }: { busy: boolean; onCreate: (passphrase: string) => void }) {
+  const [first, setFirst] = useState('');
+  const [second, setSecond] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    if ([...first].length < MIN_MASTER_PASSWORD_LENGTH) {
+      return setError(`Use at least ${MIN_MASTER_PASSWORD_LENGTH} characters.`);
+    }
+    if (first !== second) return setError('The two passphrases don’t match.');
+    setError(null);
+    onCreate(first);
+  }
+
+  return (
+    <form className="form passphrase-form" onSubmit={submit}>
+      <p>
+        First, choose a <strong>signing passphrase</strong>. Machines only accept changes signed with a key that this
+        passphrase protects. It never leaves your browser, so not even the server can change your machines. Every admin
+        who manages machines needs it.
+      </p>
+      <div className="field">
+        <label htmlFor="signing-passphrase">Signing passphrase</label>
+        <PasswordField id="signing-passphrase" value={first} onChange={setFirst} autoComplete="new-password" />
+        <StrengthMeter password={first} />
+      </div>
+      <div className="field">
+        <label htmlFor="signing-passphrase-2">Type it again</label>
+        <PasswordField id="signing-passphrase-2" value={second} onChange={setSecond} autoComplete="new-password" />
+      </div>
+      <p className="meta">
+        It can’t be recovered or changed. If it’s lost, every machine has to be added again. Keep it in a safe place.
+      </p>
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+      <button type="submit" className="btn btn-primary" disabled={busy}>
+        <Icon name="key" /> {busy ? 'Creating…' : 'Create signing key'}
+      </button>
+    </form>
+  );
+}
+
+/** Platform mode: unlock the shared signing key for this session. */
+function UnlockSigningKey({
+  record,
+  onUnlocked,
+}: {
+  record: SigningKeyRecord;
+  onUnlocked: (key: AdminSigningKey) => void;
+}) {
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      onUnlocked(await unlockWithPassphrase(record, value));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not unlock the signing key.');
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="empty">
+      <span className="empty-icon">
+        <Icon name="lock" />
+      </span>
+      <h2>Unlock machine management</h2>
+      <form className="form passphrase-form" onSubmit={submit}>
+        <p>Enter the admins’ signing passphrase. It stays in this browser and is forgotten when you close the page.</p>
+        <p className="meta">
+          Signing key <span className="mono">{record.fingerprint}</span>
+        </p>
+        <div className="field">
+          <label htmlFor="unlock-passphrase">Signing passphrase</label>
+          <PasswordField
+            id="unlock-passphrase"
+            value={value}
+            onChange={setValue}
+            autoComplete="current-password"
+            autoFocus
+          />
+        </div>
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
+        <button type="submit" className="btn btn-primary" disabled={busy || !value}>
+          {busy ? 'Unlocking…' : 'Unlock'}
+        </button>
+      </form>
+    </div>
   );
 }

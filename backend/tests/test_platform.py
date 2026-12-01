@@ -21,6 +21,8 @@ USERS = {
     "tok-bob": {"sub": "43", "email": "bob@example.com", "full_name": "Bob"},
     "tok-noemail": {"sub": "44"},
 }
+# email/password -> the platform token the fake auth service's /users/login hands out
+PASSWORDS = {("alice@example.com", "alice-platform-pw"): "tok-alice"}
 
 
 class _FakeAuth(BaseHTTPRequestHandler):
@@ -32,6 +34,20 @@ class _FakeAuth(BaseHTTPRequestHandler):
             return
         body = json.dumps(info).encode()
         self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        sent = json.loads(self.rfile.read(length) or b"{}")
+        token = PASSWORDS.get((sent.get("email"), sent.get("password")))
+        if self.path != "/api/users/login" or token is None:
+            body, code = b'{"detail": "Invalid credentials"}', 401
+        else:
+            body, code = json.dumps({"access_token": token, "token_type": "bearer"}).encode(), 200
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -71,10 +87,52 @@ def bearer(session: dict) -> dict[str, str]:
 def test_platform_routes_do_not_exist_in_password_mode(client):
     assert client.get("/api/auth/platform-config").status_code == 404
     assert client.post("/api/auth/platform-session", json={"token": "tok-alice"}).status_code == 404
+    login = {"email": "alice@example.com", "password": "alice-platform-pw"}
+    assert client.post("/api/auth/platform-login", json=login).status_code == 404
 
 
 def test_platform_config_turns_on_the_gate(client, platform_mode):
-    assert client.get("/api/auth/platform-config").json() == {"sso_enabled": True}
+    assert client.get("/api/auth/platform-config").json() == {"sso_enabled": True, "platform": True}
+
+
+def test_platform_config_can_turn_off_the_gate(client, platform_mode):
+    platform_mode.platform_gate = False
+    assert client.get("/api/auth/platform-config").json() == {"sso_enabled": False, "platform": True}
+
+
+def test_email_and_password_sign_in_reaches_the_same_account(client, platform_mode):
+    by_token = sign_in(client, "tok-alice")
+    login = {"email": " alice@example.com ", "password": "alice-platform-pw"}
+    resp = client.post("/api/auth/platform-login", json=login)
+    assert resp.status_code == 200, resp.text
+    by_password = resp.json()
+    assert by_password["email"] == by_token["email"] and by_password["vault_key"] == by_token["vault_key"]
+    assert client.get("/api/auth/me", headers=bearer(by_password)).status_code == 200
+    # Our own session token, never the platform's.
+    assert by_password["token"] != "tok-alice"
+
+
+def test_wrong_platform_password_is_401(client, platform_mode):
+    login = {"email": "alice@example.com", "password": "wrong"}
+    resp = client.post("/api/auth/platform-login", json=login)
+    assert resp.status_code == 401 and resp.json()["detail"] == "Wrong email or password"
+
+
+def test_platform_login_with_unreachable_auth_service_is_503(client, platform_mode):
+    platform_mode.platform_auth_url = "http://127.0.0.1:9/api"
+    login = {"email": "alice@example.com", "password": "alice-platform-pw"}
+    assert client.post("/api/auth/platform-login", json=login).status_code == 503
+
+
+def test_a_reloaded_page_resumes_its_session(client, platform_mode):
+    session = sign_in(client, "tok-alice")
+    resumed = client.get("/api/auth/platform-session", headers=bearer(session))
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json() == {k: session[k] for k in ("idle_timeout_seconds", "email", "vault_key", "role")}
+
+    assert client.get("/api/auth/platform-session").status_code == 401
+    assert client.post("/api/auth/logout", headers=bearer(session)).status_code == 204
+    assert client.get("/api/auth/platform-session", headers=bearer(session)).status_code == 401
 
 
 def test_password_routes_do_not_exist_in_platform_mode(client, platform_mode):

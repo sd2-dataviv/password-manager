@@ -4,10 +4,14 @@
 
 Packs every git-tracked file the image needs, swaps in workflow/node.yaml and
 workflow/docker-compose.yml at the zip root (with the database password filled in),
-and adds a .env holding PM_SECRET_KEY.
+and adds a .env holding PM_SECRET_KEY and PM_ADMIN_EMAILS.
 The secrets are generated once into workflow/.env (gitignored) and reused on
 every rebuild: Postgres keeps its first password on the volume, so new ones
 would lock the app out of its own database.
+
+Admins (who can open every vault and manage machines) are listed in workflow/.env:
+
+    PM_ADMIN_EMAILS=alice@example.com,bob@example.com
 """
 
 import secrets
@@ -41,7 +45,9 @@ def ensure_env() -> str:
             "# Secrets for the WorkflowHub deployment. Generated once; keep them stable.\n"
             f"POSTGRES_PASSWORD={db_password}\n"
             f"PM_SECRET_KEY={secrets.token_hex(32)}\n"
-            f"PM_DATABASE_URL=postgresql+psycopg://vault:{db_password}@db:5432/vault\n",
+            f"PM_DATABASE_URL=postgresql+psycopg://vault:{db_password}@db:5432/vault\n"
+            "# WorkflowHub emails of the admins, comma-separated.\n"
+            "PM_ADMIN_EMAILS=\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -70,8 +76,15 @@ def main() -> int:
     # Databases don't get env_file on the platform, so the password goes inline in the compose file.
     compose = (HERE / "docker-compose.yml").read_text(encoding="utf-8")
     compose = compose.replace("__DB_PASSWORD__", env["POSTGRES_PASSWORD"])
-    # The app only needs the secret key from .env; the DB URL is set in the compose file.
-    env_text = "# Secrets for the WorkflowHub deployment.\n" f"PM_SECRET_KEY={env['PM_SECRET_KEY']}\n"
+    # The app needs the secret key and the admin list from .env; the DB URL is set in the compose file.
+    admins = env.get("PM_ADMIN_EMAILS", "")
+    if not admins:
+        print(f"Warning: no PM_ADMIN_EMAILS in {ENV_FILE.relative_to(ROOT)}; nobody will be an admin.")
+    env_text = (
+        "# Secrets for the WorkflowHub deployment.\n"
+        f"PM_SECRET_KEY={env['PM_SECRET_KEY']}\n"
+        f"PM_ADMIN_EMAILS={admins}\n"
+    )
     OUT.parent.mkdir(exist_ok=True)
     files = tracked_files()
     with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as zf:

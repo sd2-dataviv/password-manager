@@ -27,13 +27,55 @@ export interface EncryptedItem {
   revision: number;
   created_at: string;
   updated_at: string;
+  /** Platform mode: given to this user by that admin; read-only for the user. */
+  assigned_by?: string | null;
+}
+
+/** What the signed-in user may do. The server checks again on every request. */
+export type Role = 'owner' | 'admin' | 'user';
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  role: 'admin' | 'user';
+  item_count: number;
+  assigned_count: number;
+  created_at: string;
+}
+
+export interface AdminItem extends EncryptedItem {
+  assigned_ref?: string | null;
+}
+
+export interface AdminVault {
+  user: AdminUser;
+  /** base64 raw AES-256 key of that user's vault. */
+  vault_key: string;
+  items: AdminItem[];
+}
+
+export interface AssignedCopy {
+  user_id: string;
+  email: string;
+  item_id: string;
+  revision: number;
 }
 
 export interface SigningKeyRecord {
   public_key: string;
   fingerprint: string;
   protected_private_key: string;
+  /** Platform mode: the private key is encrypted with a key from the admins' signing passphrase. */
+  kdf_salt?: string | null;
+  kdf_iterations?: number | null;
   created_at: string;
+}
+
+export interface SigningKeyUpload {
+  public_key: string;
+  protected_private_key: string;
+  kdf_salt?: string;
+  kdf_iterations?: number;
 }
 
 export interface EnrollmentToken {
@@ -172,6 +214,8 @@ export interface AuditEvent {
   id: number;
   occurred_at: string;
   actor: string;
+  /** Which admin (platform mode has several). */
+  actor_email?: string | null;
   action: string;
   host_id: string | null;
   host_name: string | null;
@@ -219,26 +263,41 @@ async function request<T>(path: string, { method = 'GET', body, token }: Request
   return data as T;
 }
 
-export interface PlatformSessionResponse {
-  token: string;
+export interface PlatformAccountResponse {
   idle_timeout_seconds: number;
   email: string;
   /** base64 raw AES-256 key, held by the server in platform mode. */
   vault_key: string;
+  role: 'admin' | 'user';
+}
+
+export interface PlatformSessionResponse extends PlatformAccountResponse {
+  token: string;
+}
+
+export interface AuthMode {
+  /** WorkflowHub accounts sign in (no master password). */
+  platform: boolean;
+  /** WorkflowHub's sign-in gate is in front of the app, so a platform token is always at hand. */
+  gate: boolean;
 }
 
 export const authApi = {
-  /** True when the server signs users in through WorkflowHub (no login form at all). */
-  platformMode: () =>
-    request<{ sso_enabled?: boolean }>('/api/auth/platform-config').then(
-      (r) => r?.sso_enabled === true,
-      (err) => {
-        if (err instanceof ApiError && err.status === 404) return false; // password mode
+  authMode: () =>
+    request<{ sso_enabled?: boolean; platform?: boolean }>('/api/auth/platform-config').then(
+      (r): AuthMode => ({ platform: r?.platform === true || r?.sso_enabled === true, gate: r?.sso_enabled === true }),
+      (err): AuthMode => {
+        if (err instanceof ApiError && err.status === 404) return { platform: false, gate: false }; // password mode
         throw err;
       },
     ),
   platformSession: (token: string) =>
     request<PlatformSessionResponse>('/api/auth/platform-session', { method: 'POST', body: { token } }),
+  /** Without the gate: the user's WorkflowHub email and password, checked by WorkflowHub. */
+  platformLogin: (email: string, password: string) =>
+    request<PlatformSessionResponse>('/api/auth/platform-login', { method: 'POST', body: { email, password } }),
+  /** Continue an app session after a reload. */
+  platformResume: (token: string) => request<PlatformAccountResponse>('/api/auth/platform-session', { token }),
   prelogin: (email: string) =>
     request<{ kdf_salt: string; kdf_iterations: number }>('/api/auth/prelogin', { method: 'POST', body: { email } }),
   register: (body: {
@@ -280,10 +339,21 @@ export function createVaultApi(token: string, onUnauthorized: () => void) {
       call<EncryptedItem>(`/api/vault/items/${id}`, { method: 'PUT', body: { data, revision } }),
     deleteItem: (id: string) => call<void>(`/api/vault/items/${id}`, { method: 'DELETE' }),
 
-    // Machine management (password mode only)
+    // Platform mode, admins only: every user's vault and assigned passwords
+    listUsers: () => call<AdminUser[]>('/api/admin/users'),
+    openUserVault: (userId: string, purpose: 'view' | 'assign' = 'view') =>
+      call<AdminVault>(`/api/admin/users/${userId}/vault?purpose=${purpose}`),
+    createUserItem: (userId: string, body: { id: string; data: string; assigned: boolean; assigned_ref?: string }) =>
+      call<AdminItem>(`/api/admin/users/${userId}/items`, { method: 'POST', body }),
+    updateUserItem: (userId: string, itemId: string, body: { data: string; revision: number; assigned?: boolean }) =>
+      call<AdminItem>(`/api/admin/users/${userId}/items/${itemId}`, { method: 'PUT', body }),
+    deleteUserItem: (userId: string, itemId: string) =>
+      call<void>(`/api/admin/users/${userId}/items/${itemId}`, { method: 'DELETE' }),
+    findAssigned: (ref: string) => call<AssignedCopy[]>(`/api/admin/assigned?ref=${encodeURIComponent(ref)}`),
+
+    // Machine management (password mode: every account; platform mode: admins)
     getSigningKey: () => call<SigningKeyRecord>('/api/signing-key'),
-    putSigningKey: (body: { public_key: string; protected_private_key: string }) =>
-      call<SigningKeyRecord>('/api/signing-key', { method: 'PUT', body }),
+    putSigningKey: (body: SigningKeyUpload) => call<SigningKeyRecord>('/api/signing-key', { method: 'PUT', body }),
     createEnrollmentToken: (name: string) =>
       call<EnrollmentToken & { token: string }>('/api/hosts/enrollment-tokens', { method: 'POST', body: { name } }),
     getEnrollmentToken: (id: string) => call<EnrollmentToken>(`/api/hosts/enrollment-tokens/${id}`),

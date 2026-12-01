@@ -63,6 +63,18 @@ export function describeEvent(e: AuditEvent): string {
       if (failed.length) parts.push(`failed for ${failed.join(', ')}`);
       return `${machine} ${parts.join('; ') || 'is up to date'}`;
     }
+    case 'vault.opened': {
+      const who = str(e.details.email) || e.target;
+      return e.details.purpose === 'assign' ? `${who}’s vault opened to give them a password` : `${who}’s vault opened`;
+    }
+    case 'vault.item_created':
+      return e.details.assigned
+        ? `Password given to ${str(e.details.email) || e.target} (read-only for them)`
+        : `Password added to ${str(e.details.email) || e.target}’s vault`;
+    case 'vault.item_updated':
+      return `Password in ${str(e.details.email) || e.target}’s vault changed`;
+    case 'vault.item_deleted':
+      return `Password deleted from ${str(e.details.email) || e.target}’s vault`;
     default:
       return e.target ? `${e.action} (${e.target})` : e.action;
   }
@@ -71,10 +83,17 @@ export function describeEvent(e: AuditEvent): string {
 interface ActivityProps {
   api: VaultApi;
   onError: (err: unknown) => void;
+  /** Platform mode: several admins, so name the one who did it. */
+  showActor?: boolean;
+}
+
+function actorLabel(e: AuditEvent, showActor: boolean): string {
+  if (e.actor === 'agent') return 'by the machine';
+  return showActor && e.actor_email ? `by ${e.actor_email}` : 'by you';
 }
 
 /** FR-18: the audit log, newest first, filterable by machine. Entries can't be edited or deleted. */
-export function Activity({ api, onError }: ActivityProps) {
+export function Activity({ api, onError, showActor = false }: ActivityProps) {
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [hostId, setHostId] = useState('');
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
@@ -160,7 +179,7 @@ export function Activity({ api, onError }: ActivityProps) {
                 <div className="activity-main">
                   <span>{describeEvent(e)}</span>
                   <span className="meta">
-                    {e.actor === 'agent' ? 'by the machine' : 'by you'}
+                    {actorLabel(e, showActor)}
                     {e.ip ? ` · ${e.ip}` : ''}
                     {e.outcome !== 'success' ? ` · ${e.outcome}` : ''}
                   </span>

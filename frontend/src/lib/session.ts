@@ -1,4 +1,13 @@
-import { authApi, type Account, type SessionResponse, type VaultApi } from './api';
+import {
+  ApiError,
+  authApi,
+  createVaultApi,
+  type Account,
+  type PlatformAccountResponse,
+  type Role,
+  type SessionResponse,
+  type VaultApi,
+} from './api';
 import {
   DEFAULT_KDF_ITERATIONS,
   deriveMasterKeys,
@@ -20,6 +29,8 @@ export interface UnlockedSession {
   idleTimeoutMs: number;
   /** Signed in through WorkflowHub: no master password, so no lock, unlock or password change. */
   platform: boolean;
+  /** "owner" in password mode; "admin" or "user" in platform mode. */
+  role: Role;
 }
 
 function toSession(response: SessionResponse, vaultKey: CryptoKey): UnlockedSession {
@@ -29,25 +40,93 @@ function toSession(response: SessionResponse, vaultKey: CryptoKey): UnlockedSess
     vaultKey,
     idleTimeoutMs: response.idle_timeout_seconds * 1000,
     platform: false,
+    role: 'owner',
   };
 }
 
+/** No platform token and no session to resume: ask for the WorkflowHub email and password. */
 export class NotInPlatformError extends Error {}
 
-/** Platform mode: sign in with the WorkflowHub token; the server supplies the vault key. */
-export async function platformSignIn(): Promise<UnlockedSession> {
-  const token = await platformToken();
-  if (!token) throw new NotInPlatformError('Open this app from WorkflowHub to sign in.');
-  const response = await authApi.platformSession(token);
-  clearTokenFromUrl();
+// Without WorkflowHub's gate, a reloaded page has no platform token, so this tab keeps its app
+// session token (never the platform token, which works for every WorkflowHub app). It ends with
+// the tab, on sign-out, and when the server's idle or absolute session limit is reached.
+const RESUME_KEY = 'pm.platformSession';
+
+function savedSession(): string | null {
+  try {
+    return sessionStorage.getItem(RESUME_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(token: string): void {
+  try {
+    sessionStorage.setItem(RESUME_KEY, token);
+  } catch {
+    // Storage blocked: a reload asks to sign in again.
+  }
+}
+
+export function forgetPlatformSession(): void {
+  try {
+    sessionStorage.removeItem(RESUME_KEY);
+  } catch {
+    // Nothing was stored.
+  }
+}
+
+async function toPlatformSession(token: string, response: PlatformAccountResponse): Promise<UnlockedSession> {
+  const vaultKey = await importVaultKey(response.vault_key);
+  const previous = savedSession();
+  if (previous && previous !== token) {
+    const replaced = createVaultApi(previous, () => {}); // end the session this one replaces
+    replaced.logout().catch(() => {});
+  }
+  saveSession(token);
   return {
-    token: response.token,
+    token,
     // Platform users have no master password, so the key-derivation fields are unused.
     account: { email: response.email, kdf_salt: '', kdf_iterations: 0, protected_vault_key: '' },
-    vaultKey: await importVaultKey(response.vault_key),
+    vaultKey,
     idleTimeoutMs: response.idle_timeout_seconds * 1000,
     platform: true,
+    role: response.role === 'admin' ? 'admin' : 'user',
   };
+}
+
+/**
+ * Platform mode, without a form: a fresh WorkflowHub token wins (it may be another person), then
+ * this tab's saved session. The server supplies the vault key either way.
+ */
+export async function platformSignIn(): Promise<UnlockedSession> {
+  const token = await platformToken();
+  if (token) {
+    try {
+      const response = await authApi.platformSession(token);
+      return await toPlatformSession(response.token, response);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) throw err; // expired: try the others
+    } finally {
+      clearTokenFromUrl();
+    }
+  }
+  const saved = savedSession();
+  if (saved) {
+    try {
+      return await toPlatformSession(saved, await authApi.platformResume(saved));
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) throw err;
+      forgetPlatformSession();
+    }
+  }
+  throw new NotInPlatformError('Sign in with your WorkflowHub account.');
+}
+
+/** Platform mode, opened directly: the user's WorkflowHub email and password. */
+export async function platformPasswordSignIn(email: string, password: string): Promise<UnlockedSession> {
+  const response = await authApi.platformLogin(normalizeEmail(email), password);
+  return toPlatformSession(response.token, response);
 }
 
 export function normalizeEmail(email: string): string {

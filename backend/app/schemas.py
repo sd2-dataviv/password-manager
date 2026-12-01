@@ -96,3 +96,5 @@ class ItemOut(BaseModel):
     revision: int
     created_at: datetime
     updated_at: datetime
+    # Platform mode: given to this user by an admin (their email); read-only for the user.
+    assigned_by: str | None = None

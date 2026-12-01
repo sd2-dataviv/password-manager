@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError, type HostInfo, type SigningKeyRecord } from './api';
+import { ApiError, type HostInfo, type SigningKeyRecord, type SigningKeyUpload } from './api';
 import { generateVaultKey } from './crypto';
 import {
   checkHostTrust,
@@ -8,7 +8,10 @@ import {
   fingerprint,
   importPublicKey,
   loadSigningKey,
+  needsPassphrase,
   normalizeFingerprint,
+  passphraseProtection,
+  unlockWithPassphrase,
   signText,
   trustMessage,
   verifyText,
@@ -31,7 +34,7 @@ function memoryStore(): SigningKeyStore & { record: SigningKeyRecord | null } {
       if (!store.record) throw new ApiError('No signing key yet', 404);
       return store.record;
     },
-    async putSigningKey(body: { public_key: string; protected_private_key: string }) {
+    async putSigningKey(body: SigningKeyUpload) {
       if (store.record) throw new ApiError('A signing key already exists', 409);
       store.record = { ...body, fingerprint: await fingerprint(body.public_key), created_at: new Date().toISOString() };
       return store.record;
@@ -91,6 +94,24 @@ describe('admin signing key', () => {
     expect(loaded?.fingerprint).toBe(created.fingerprint);
     const sig = await signText(created, 'hello');
     expect(await verifyText(loaded!.publicKey, sig, 'hello')).toBe(true);
+  });
+
+  it('in platform mode is protected by the admins’ passphrase, not the vault key', async () => {
+    const store = memoryStore();
+    const created = await createSigningKey(store, await passphraseProtection('correct horse battery staple'));
+    const record = store.record!;
+    expect(needsPassphrase(record)).toBe(true);
+    expect(record.kdf_iterations).toBe(600_000);
+
+    const unlocked = await unlockWithPassphrase(record, 'correct horse battery staple');
+    expect(unlocked.fingerprint).toBe(created.fingerprint);
+    await expect(unlockWithPassphrase(record, 'correct horse battery stapler')).rejects.toThrow('Wrong passphrase.');
+    // A vault key (which the server holds in platform mode) does not open it.
+    await expect(loadSigningKey(store, await generateVaultKey())).rejects.toThrow(/could not be decrypted/);
+    // Another admin who set up a key at the same moment is told to use the first one.
+    await expect(createSigningKey(store, await passphraseProtection('another passphrase!!'))).rejects.toThrow(
+      /Unlock it with their passphrase/,
+    );
   });
 
   it('uses the existing key when another tab created one first', async () => {

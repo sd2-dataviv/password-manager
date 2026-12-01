@@ -6,6 +6,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
+from .schemas import Iterations, Salt
+
 # base64 DER SubjectPublicKeyInfo of a P-256 key is 91 bytes (124 base64 chars); allow some slack.
 PublicKey = Annotated[str, StringConstraints(min_length=40, max_length=200, pattern=r"^[A-Za-z0-9+/]+={0,2}$")]
 # Raw r||s ECDSA P-256 signature: 64 bytes = 88 base64 chars.
@@ -30,6 +32,16 @@ ReportedKey = Annotated[str, StringConstraints(max_length=16_384, pattern=r"^[^\
 class SigningKeyCreate(BaseModel):
     public_key: PublicKey
     protected_private_key: ProtectedPrivateKey
+    # Platform mode (required there, refused in password mode): the private key is encrypted with
+    # a key derived from the admins' signing passphrase, PBKDF2-SHA256 with these parameters.
+    kdf_salt: Salt | None = None
+    kdf_iterations: Iterations | None = None
+
+    @model_validator(mode="after")
+    def _kdf_together(self) -> "SigningKeyCreate":
+        if (self.kdf_salt is None) != (self.kdf_iterations is None):
+            raise ValueError("kdf_salt and kdf_iterations go together")
+        return self
 
 
 class SigningKeyOut(BaseModel):
@@ -38,6 +50,8 @@ class SigningKeyOut(BaseModel):
     public_key: str
     fingerprint: str
     protected_private_key: str
+    kdf_salt: str | None
+    kdf_iterations: int | None
     created_at: datetime
 
 
@@ -198,6 +212,7 @@ class AuditEventOut(BaseModel):
     id: int
     occurred_at: datetime
     actor: str
+    actor_email: str | None
     action: str
     host_id: uuid.UUID | None
     host_name: str | None

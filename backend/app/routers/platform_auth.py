@@ -1,9 +1,13 @@
-"""WorkflowHub sign-in (PM_AUTH_MODE=platform): no email form and no master password.
+"""WorkflowHub sign-in (PM_AUTH_MODE=platform): no master password.
 
-The platform's gate signs the user in before the page loads and hands the browser a platform
-token. The browser posts it here; we ask the platform's auth service who owns it, find or create
-our user row, and return an app session plus the user's vault key. The vault key is derived on
-the server from PM_SECRET_KEY, so this mode is NOT zero-knowledge: the server can read vaults.
+The browser gets a platform token (from WorkflowHub's gate, or the #sso_token its Open button adds)
+and posts it here; we ask the platform's auth service who owns it, find or create our user row, and
+return an app session plus the user's vault key. Without the gate (PM_PLATFORM_GATE=false) a user
+can also sign in with their WorkflowHub email and password, which we pass to the auth service, and
+a reloaded page resumes its app session. The platform token itself is never kept.
+
+The vault key is derived on the server from PM_SECRET_KEY, so this mode is NOT zero-knowledge:
+the server can read vaults.
 """
 
 import hashlib
@@ -20,9 +24,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ..config import Settings
-from ..deps import AppSettings, DbSession, platform_mode_only
+from ..deps import AppSettings, Current, DbSession, platform_mode_only
 from ..models import User
 from ..ratelimit import rate_limit
+from ..roles import role_of
 from ..security import platform_vault_key
 from .auth import create_session
 
@@ -74,13 +79,25 @@ def verify_platform_token(token: str, settings: Settings) -> dict:
     return info
 
 
+def _free_email(db: DbSession, email: str | None, user: User | None) -> str | None:
+    """The platform email, if no other account uses it."""
+    email = (email or "").strip().lower()[:254]
+    if not email:
+        return None
+    owner = db.scalar(select(User.id).where(User.email == email))
+    return email if owner is None or (user is not None and owner == user.id) else None
+
+
 def _find_or_create_user(db: DbSession, platform_id: str, email: str | None) -> User:
     user = db.scalar(select(User).where(User.platform_id == platform_id))
     if user is not None:
+        # Follow email changes on the platform: admin rights are granted by email (app/roles.py).
+        fresh = _free_email(db, email, user)
+        if fresh and fresh != user.email:
+            user.email = fresh
+            db.commit()
         return user
-    email = (email or "").strip().lower()[:254]
-    if not email or db.scalar(select(User.id).where(User.email == email)) is not None:
-        email = f"user-{platform_id}@workflowhub.invalid"[:254]
+    email = _free_email(db, email, None) or f"user-{platform_id}@workflowhub.invalid"[:254]
     user = User(platform_id=platform_id, email=email)
     db.add(user)
     try:
@@ -93,22 +110,79 @@ def _find_or_create_user(db: DbSession, platform_id: str, email: str | None) -> 
     return user
 
 
+def platform_login_token(email: str, password: str, settings: Settings) -> str:
+    """Sign in to WorkflowHub's auth service with an email and password; returns a platform token."""
+    if not settings.platform_auth_url:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Platform sign-in is not configured")
+    url = settings.platform_auth_url.rstrip("/") + "/users/login"
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Platform sign-in is misconfigured")
+    payload = json.dumps({"email": email, "password": password}).encode()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    request = urllib.request.Request(url, data=payload, headers=headers, method="POST")  # noqa: S310
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 (scheme checked above)
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code >= 500:
+            log.warning("Platform auth service failed a sign-in (HTTP %s)", exc.code)
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Auth service unavailable") from None
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Wrong email or password") from None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        log.exception("Platform auth service unavailable")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Auth service unavailable") from None
+    token = data.get("access_token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Wrong email or password")
+    return token
+
+
 @router.get("/platform-config", dependencies=[platform_mode_only])
-def platform_config() -> dict[str, bool]:
-    """Public. {"sso_enabled": true} tells WorkflowHub to put its sign-in gate in front of the app."""
-    return {"sso_enabled": True}
+def platform_config(settings: AppSettings) -> dict[str, bool]:
+    """Public. `sso_enabled` tells WorkflowHub whether to put its sign-in gate in front of the app;
+    `platform` tells our own frontend that this is platform mode, gate or not."""
+    return {"sso_enabled": settings.platform_gate, "platform": True}
 
 
 class PlatformSessionRequest(BaseModel):
     token: str = Field(min_length=1, max_length=8192)
 
 
-class PlatformSessionResponse(BaseModel):
-    token: str
+class PlatformLoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class PlatformAccountResponse(BaseModel):
     idle_timeout_seconds: int
     email: str
     # base64 raw AES-256 key for the browser's existing item encryption.
     vault_key: str
+    # "admin" (PM_ADMIN_EMAILS) or "user". The server checks it again on every request.
+    role: str
+
+
+class PlatformSessionResponse(PlatformAccountResponse):
+    token: str
+
+
+def _account(user: User, settings: Settings) -> PlatformAccountResponse:
+    return PlatformAccountResponse(
+        idle_timeout_seconds=settings.session_idle_minutes * 60,
+        email=user.email,
+        vault_key=platform_vault_key(user.id.bytes, settings.secret_key),
+        role=role_of(user, settings),
+    )
+
+
+def _start_platform_session(token: str, db: DbSession, settings: Settings) -> PlatformSessionResponse:
+    info = verify_platform_token(token, settings)
+    platform_id = str(info["sub"]).strip()[:128]
+    if platform_id.startswith("__"):  # reserved for the organization account (app/roles.py)
+        raise _unauthorized()
+    user = _find_or_create_user(db, platform_id, info.get("email"))
+    account = _account(user, settings)
+    return PlatformSessionResponse(token=create_session(db, user, settings), **account.model_dump())
 
 
 @router.post(
@@ -117,11 +191,21 @@ class PlatformSessionResponse(BaseModel):
     dependencies=[platform_mode_only, rate_limit("prelogin", "prelogin_requests_per_minute", 60)],
 )
 def platform_session(body: PlatformSessionRequest, db: DbSession, settings: AppSettings) -> PlatformSessionResponse:
-    info = verify_platform_token(body.token, settings)
-    user = _find_or_create_user(db, str(info["sub"]).strip()[:128], info.get("email"))
-    return PlatformSessionResponse(
-        token=create_session(db, user, settings),
-        idle_timeout_seconds=settings.session_idle_minutes * 60,
-        email=user.email,
-        vault_key=platform_vault_key(user.id.bytes, settings.secret_key),
-    )
+    return _start_platform_session(body.token, db, settings)
+
+
+@router.post(
+    "/platform-login",
+    response_model=PlatformSessionResponse,
+    dependencies=[platform_mode_only, rate_limit("login", "login_attempts_per_minute", 60)],
+)
+def platform_login(body: PlatformLoginRequest, db: DbSession, settings: AppSettings) -> PlatformSessionResponse:
+    """Opened without the gate and without #sso_token: the user's WorkflowHub email and password."""
+    token = platform_login_token(body.email.strip(), body.password, settings)
+    return _start_platform_session(token, db, settings)
+
+
+@router.get("/platform-session", response_model=PlatformAccountResponse, dependencies=[platform_mode_only])
+def resume_platform_session(current: Current, settings: AppSettings) -> PlatformAccountResponse:
+    """A reloaded page continues its app session (same idle and absolute limits) instead of signing in again."""
+    return _account(current.user, settings)

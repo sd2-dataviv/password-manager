@@ -1,7 +1,8 @@
 # WorkflowHub stack. The platform keeps only build/image, command, entrypoint, environment,
 # env_file, ports, depends_on, healthcheck, restart and named volumes, and provides HTTPS itself,
 # so there is no Caddy, no custom network and no published database port here.
-# PM_SECRET_KEY comes from .env. The database password is written inline by build_zip.py
+# PM_SECRET_KEY and PM_ADMIN_EMAILS (the admins' WorkflowHub emails) come from .env.
+# The database password is written inline by build_zip.py
 # (it fills in the password placeholder below): the platform does not pass env_file to database services,
 # so the db and the app must both read it from `environment`.
 services:
@@ -11,10 +12,14 @@ services:
     env_file: .env
     environment:
       PM_ENVIRONMENT: production
-      # No login form: WorkflowHub signs users in (it sets WFH_AUTH_SERVICE_URL at start-up).
+      # WorkflowHub accounts sign in; no master password (WFH_AUTH_SERVICE_URL is set at start-up).
       # The server derives each user's vault key from PM_SECRET_KEY, so never change that key
       # after the first deploy, or saved passwords become unreadable.
       PM_AUTH_MODE: platform
+      # No WorkflowHub gate in front of the app: machines' agents must reach /api/agent/* without a
+      # platform session. Users arrive with #sso_token from WorkflowHub's Open button, or sign in
+      # with their WorkflowHub email and password; every API call is still checked by the app.
+      PM_PLATFORM_GATE: "false"
       # The host is the database SERVICE NAME below. It is deliberately unique: a generic name
       # like `db` resolved to another Postgres on the platform's shared network.
       PM_DATABASE_URL: postgresql+psycopg://vault:__DB_PASSWORD__@pmvault-postgres:5432/vault

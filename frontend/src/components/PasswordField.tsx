@@ -14,6 +14,7 @@ interface PasswordFieldProps {
   onRevealedChange?: (revealed: boolean) => void;
   /** Extra buttons rendered inside the field, after the show/hide toggle. */
   actions?: ReactNode;
+  readOnly?: boolean;
 }
 
 export function PasswordField({
@@ -27,6 +28,7 @@ export function PasswordField({
   revealed,
   onRevealedChange,
   actions,
+  readOnly,
 }: PasswordFieldProps) {
   const [internalRevealed, setInternalRevealed] = useState(false);
   const isRevealed = revealed ?? internalRevealed;
@@ -38,6 +40,7 @@ export function PasswordField({
         id={id}
         type={isRevealed ? 'text' : 'password'}
         value={value}
+        readOnly={readOnly}
         onChange={(e) => onChange(e.target.value)}
         autoComplete={autoComplete}
         required={required}

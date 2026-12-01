@@ -18,7 +18,7 @@ from .db import engine
 from .logging_config import configure_logging
 from .maintenance import maintenance_loop
 from .middleware import BodySizeLimitMiddleware, install_middleware
-from .routers import agent, auth, hosts, platform_auth, vault
+from .routers import admin, agent, auth, hosts, platform_auth, vault
 
 settings = get_settings()
 configure_logging(settings.log_level, settings.json_logs)
@@ -69,6 +69,7 @@ app.include_router(platform_auth.router)
 app.include_router(vault.router)
 app.include_router(hosts.router)
 app.include_router(agent.router)
+app.include_router(admin.router)
 
 
 @app.get("/api/health", tags=["ops"])

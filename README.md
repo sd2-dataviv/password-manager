@@ -168,7 +168,7 @@ You must terminate TLS in front of the app. Browsers only allow Web Crypto on HT
 
 ## Managing Ubuntu machines
 
-Available in email + master password mode only. In WorkflowHub mode the server holds the keys, so the feature is disabled there. The design is in [docs/linux-user-management.md](docs/linux-user-management.md).
+Available to every account in email + master password mode, and to admins in WorkflowHub mode (see [WorkflowHub deployment](#workflowhub-deployment)). The design is in [docs/linux-user-management.md](docs/linux-user-management.md).
 
 A small agent runs on each machine. It connects **out** to the app over HTTPS, so no ports are opened on the machine. Changes are signed in your browser with a key kept in your encrypted vault, and the agent only accepts changes signed with that key, so even a compromised server cannot change your machines.
 
@@ -211,6 +211,8 @@ All settings are environment variables with the `PM_` prefix. See [backend/app/c
 | `PM_DB_POOL_SIZE` / `PM_DB_MAX_OVERFLOW` | `5` / `10` | Per-worker connection pool. Keep workers × (pool + overflow) below Postgres `max_connections`. |
 | `PM_LOG_LEVEL` / `PM_LOG_JSON` | `INFO` / auto | Logging |
 | `PM_AUTH_MODE` | `password` | `platform` replaces the login with WorkflowHub sign-in (see below) |
+| `PM_ADMIN_EMAILS` | empty | Platform mode: comma-separated WorkflowHub emails of the admins |
+| `PM_PLATFORM_GATE` | `true` | Platform mode: ask WorkflowHub to put its sign-in gate in front of the app. The WorkflowHub upload sets `false` so agents can connect. |
 | `PM_ALLOW_ANY_HOST` | `false` | Allow `PM_TRUSTED_HOSTS=["*"]` in production, for hosts whose proxy picks the hostname |
 | `PM_ENROLLMENT_TOKEN_MINUTES` | `60` | How long an *Add machine* command stays valid |
 | `PM_AGENT_OFFLINE_AFTER_SECONDS` | `120` | A machine with no check-in for this long shows as offline |
@@ -220,7 +222,38 @@ All settings are environment variables with the `PM_` prefix. See [backend/app/c
 
 `python workflow/build_zip.py` writes `dist/password-manager-workflow.zip`, an application upload for WorkflowHub. It uses [workflow/node.yaml](workflow/node.yaml) and [workflow/docker-compose.yml](workflow/docker-compose.yml), and keeps its generated secrets in `workflow/.env` (gitignored; keep it, the same secrets must be reused on every upload).
 
-That deployment runs with `PM_AUTH_MODE=platform`: there is no login form, no master password and no lock screen. WorkflowHub's gate signs users in and the backend checks their platform token with the auth service at `WFH_AUTH_SERVICE_URL`. **This mode is not zero-knowledge:** each user's vault key is derived on the server from `PM_SECRET_KEY`, so the server (and anyone who obtains the database plus that key) can decrypt vaults. Changing `PM_SECRET_KEY` makes every saved item unreadable.
+That deployment runs with `PM_AUTH_MODE=platform`: people sign in with their WorkflowHub account, and there is no master password and no lock screen. The backend checks every platform token, and every WorkflowHub email and password, with the auth service at `WFH_AUTH_SERVICE_URL`. **This mode is not zero-knowledge:** each user's vault key is derived on the server from `PM_SECRET_KEY`, so the server (and anyone who obtains the database plus that key) can decrypt vaults. Changing `PM_SECRET_KEY` makes every saved item unreadable.
+
+**Roles.** Admins are the people whose WorkflowHub emails are in `PM_ADMIN_EMAILS`. Everyone else is a user.
+
+| | User | Admin |
+| --- | --- | --- |
+| Own vault | Read and change it, except passwords marked *From admin*, which are read-only | Read and change |
+| Other people's vaults | None | **Users** page: read, change, delete, and give read-only passwords. Opening a vault and every change are recorded in Activity. |
+| Machines and Activity | None | Shared by all admins. Activity names the admin who did each thing. |
+
+To set the admins, add a line to `workflow/.env`, then rebuild and upload the zip. The change applies on each person's next request.
+
+```
+PM_ADMIN_EMAILS=alice@example.com,bob@example.com
+```
+
+**Machines on WorkflowHub.** The first admin to open **Machines** chooses a **signing passphrase**. It encrypts the admins' signing key in the browser and is never sent to the server, so the database and `PM_SECRET_KEY` alone can't change your machines. Share it with the other admins who manage machines; each enters it once per page load. If it is lost, the key can't be recovered, and the app has no way to replace it: keep it in a safe place. A compromised server could still serve the browser code that captures the passphrase, so treat the deployment as trusted.
+
+**No WorkflowHub gate.** WorkflowHub's sign-in gate redirects every request without a browser session to its login page, including the agents' calls to `/api/agent/*`, which carry their own tokens. So the upload sets `PM_PLATFORM_GATE=false`, and `/api/auth/platform-config` asks WorkflowHub not to put its gate in front of the app. Without the gate:
+
+- **Open** in WorkflowHub still signs people in, with the `#sso_token` it adds to the address.
+- Opening the address directly shows a form for the person's **WorkflowHub** email and password. The app passes them to WorkflowHub's auth service and doesn't keep them. It uses the same per-IP limit as other sign-ins (`PM_LOGIN_ATTEMPTS_PER_MINUTE`).
+- A reload continues the session. The tab keeps the app's own session token in `sessionStorage`, never the WorkflowHub token. The session ends when the tab closes, on **Sign out**, after 15 minutes without activity, or after 12 hours (`PM_SESSION_IDLE_MINUTES`, `PM_SESSION_MAX_HOURS`). The person then signs in again.
+- Every API call is still checked by the app itself, so the gate was never what kept vaults apart.
+
+If WorkflowHub's operators have listed the app in `SSO_EDGE_ENABLED_FEATURE_IDS` (for example a glob like `password-*`), the gate stays on; ask them to take it out. After uploading, check from any machine:
+
+```bash
+curl -i https://<your-app-url>/api/agent/state
+```
+
+A `401` with a JSON body from the app means agents can connect. A `302` to `/__wfh_sso/login` means the gate is still in front of the app.
 
 ## Roadmap
 

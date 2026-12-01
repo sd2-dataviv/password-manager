@@ -45,6 +45,15 @@ class Settings(BaseSettings):
         default="", validation_alias=AliasChoices("WFH_AUTH_SERVICE_URL", "PM_PLATFORM_AUTH_URL")
     )
 
+    # Platform mode: put WorkflowHub's sign-in gate in front of the whole app (/api/auth/platform-config
+    # tells the platform). Without it, the agent API is reachable by machines, and users are signed in
+    # by the #sso_token that WorkflowHub's Open button adds, or by their WorkflowHub email and password.
+    platform_gate: bool = True
+
+    # Platform mode: comma-separated platform emails of the admins (see app/roles.py). Admins can
+    # read and edit every vault and manage the machines; everyone else only has their own vault.
+    admin_emails: str = ""
+
     # --- Sessions & brute-force protection ---
     session_idle_minutes: int = 15
     session_max_hours: int = 12
@@ -61,7 +70,7 @@ class Settings(BaseSettings):
     default_kdf_iterations: int = 600_000
     max_items_per_user: int = 10_000
 
-    # --- Linux machine management (password mode only) ---
+    # --- Linux machine management (password mode: each account; platform mode: admins) ---
     enrollment_token_minutes: int = 60
     max_hosts_per_user: int = 1_000
     agent_poll_seconds: int = 30  # sent to agents at enrollment
@@ -77,6 +86,10 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def admin_email_set(self) -> frozenset[str]:
+        return frozenset(e.strip().lower() for e in self.admin_emails.split(",") if e.strip())
 
     @property
     def docs_enabled(self) -> bool:

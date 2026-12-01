@@ -9,6 +9,7 @@ import {
   type InventoryUser,
   type VaultApi,
 } from '../lib/api';
+import { machineRef } from '../lib/assign';
 import type { AdminSigningKey, HostTrust } from '../lib/fleet';
 import { formatDate, formatDateTime, formatRelative } from '../lib/format';
 import {
@@ -33,6 +34,7 @@ import {
   type SyncState,
 } from '../lib/hostState';
 import { describeEvent } from './Activity';
+import { useAssigner } from './AssignContext';
 import { ConfirmFingerprint } from './ConfirmFingerprint';
 import { DriftDialog } from './DriftDialog';
 import { DeleteGroupDialog, GroupDialog } from './GroupDialog';
@@ -71,6 +73,7 @@ export function MachinePage({
   onSavePassword,
 }: MachinePageProps) {
   const notify = useToast();
+  const assigner = useAssigner();
   const [detail, setDetail] = useState<HostDetail | null>(null);
   const [desired, setDesired] = useState<DesiredState | null>(null);
   const [stateError, setStateError] = useState<string | null>(null);
@@ -514,6 +517,10 @@ export function MachinePage({
           onSubmit={async (removeHome, killSessions) => {
             await publish({ kind: 'delete', name: dialog.user.name, removeHome, killSessions });
             notify(`${dialog.user.name} will be deleted from ${host.name}.`);
+            // Platform mode: a password given to someone for this account goes with it.
+            await assigner
+              ?.revoke(machineRef(host.id, dialog.user.name))
+              .catch(() => notify('The copy given to a user could not be removed.', 'error'));
           }}
           onClose={() => setDialog(null)}
         />

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type FormEvent, type ReactNode } from 'react';
 import type { LoginFields, VaultEntry } from '../lib/vault';
 import { Icon } from './Icon';
 import { Modal } from './Modal';
@@ -12,6 +12,12 @@ interface EntryDialogProps {
   onDelete: () => Promise<void>;
   onCopy: (text: string, label: string) => void;
   onClose: () => void;
+  /** Shown instead of the form controls: the entry can be read and copied, not changed. */
+  readOnly?: string;
+  /** Extra form content above the buttons (for example an admin's sharing option). */
+  children?: ReactNode;
+  /** Dialog title for a new entry. */
+  newTitle?: string;
 }
 
 const EMPTY: LoginFields = { title: '', username: '', password: '', url: '', notes: '', favorite: false };
@@ -19,7 +25,16 @@ const EMPTY: LoginFields = { title: '', username: '', password: '', url: '', not
 const formatDate = (iso: string) =>
   new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 
-export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryDialogProps) {
+export function EntryDialog({
+  entry,
+  onSave,
+  onDelete,
+  onCopy,
+  onClose,
+  readOnly,
+  children,
+  newTitle = 'New login',
+}: EntryDialogProps) {
   const [fields, setFields] = useState<LoginFields>(() =>
     entry
       ? {
@@ -33,7 +48,7 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
       : EMPTY,
   );
   const [revealed, setRevealed] = useState(false);
-  const [showGenerator, setShowGenerator] = useState(!entry);
+  const [showGenerator, setShowGenerator] = useState(!entry && !readOnly);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,8 +77,9 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
   }
 
   return (
-    <Modal title={entry ? 'Edit login' : 'New login'} onClose={onClose} wide>
+    <Modal title={readOnly ? (entry?.title ?? 'Login') : entry ? 'Edit login' : newTitle} onClose={onClose} wide>
       <form onSubmit={onSubmit} className="form">
+        {readOnly && <p className="notice">{readOnly}</p>}
         <div className="field-row">
           <div className="field grow">
             <label htmlFor="entry-title">Name</label>
@@ -73,12 +89,14 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
               onChange={(e) => set('title', e.target.value)}
               placeholder="e.g. GitHub"
               maxLength={200}
-              autoFocus
+              autoFocus={!readOnly}
               autoComplete="off"
+              readOnly={Boolean(readOnly)}
             />
           </div>
           <button
             type="button"
+            hidden={Boolean(readOnly)}
             className={`icon-btn fav-toggle${fields.favorite ? ' active' : ''}`}
             onClick={() => set('favorite', !fields.favorite)}
             aria-pressed={fields.favorite}
@@ -99,6 +117,7 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
               autoComplete="off"
               spellCheck={false}
               autoCapitalize="off"
+              readOnly={Boolean(readOnly)}
             />
             <button
               type="button"
@@ -116,7 +135,12 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
         <div className="field">
           <div className="label-row">
             <label htmlFor="entry-password">Password</label>
-            <button type="button" className="link-btn" onClick={() => setShowGenerator((v) => !v)}>
+            <button
+              type="button"
+              className="link-btn"
+              hidden={Boolean(readOnly)}
+              onClick={() => setShowGenerator((v) => !v)}
+            >
               <Icon name="wand" /> {showGenerator ? 'Hide generator' : 'Generate'}
             </button>
           </div>
@@ -127,6 +151,7 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
             autoComplete="new-password"
             revealed={revealed}
             onRevealedChange={setRevealed}
+            readOnly={Boolean(readOnly)}
             actions={
               <button
                 type="button"
@@ -140,7 +165,7 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
               </button>
             }
           />
-          <StrengthMeter password={fields.password} />
+          {!readOnly && <StrengthMeter password={fields.password} />}
           {showGenerator && (
             <PasswordGenerator
               onGenerate={(pw) => {
@@ -162,6 +187,7 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
             autoComplete="off"
             spellCheck={false}
             maxLength={2048}
+            readOnly={Boolean(readOnly)}
           />
         </div>
 
@@ -173,8 +199,11 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
             value={fields.notes}
             onChange={(e) => set('notes', e.target.value)}
             maxLength={20000}
+            readOnly={Boolean(readOnly)}
           />
         </div>
+
+        {children}
 
         {entry && (
           <p className="meta">
@@ -192,7 +221,12 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
           <div className="confirm-bar" role="alertdialog" aria-label="Confirm delete">
             <span>Delete “{entry?.title}” permanently?</span>
             <div className="actions">
-              <button type="button" className="btn btn-ghost" onClick={() => setConfirmingDelete(false)} disabled={busy}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setConfirmingDelete(false)}
+                disabled={busy}
+              >
                 Keep
               </button>
               <button type="button" className="btn btn-danger" onClick={() => void run(onDelete)} disabled={busy}>
@@ -200,6 +234,13 @@ export function EntryDialog({ entry, onSave, onDelete, onCopy, onClose }: EntryD
               </button>
             </div>
           </div>
+        ) : readOnly ? (
+          <footer className="modal-footer">
+            <span className="spacer" />
+            <button type="button" className="btn btn-primary" onClick={onClose}>
+              Close
+            </button>
+          </footer>
         ) : (
           <footer className="modal-footer">
             {entry && (

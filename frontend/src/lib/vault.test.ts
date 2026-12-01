@@ -20,6 +20,7 @@ const entry = (id: string, password: string): VaultEntry => ({
   revision: 1,
   createdAt: '',
   updatedAt: '',
+  assignedBy: null,
 });
 
 describe('safeHref', () => {

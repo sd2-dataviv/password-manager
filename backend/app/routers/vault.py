@@ -15,6 +15,10 @@ def _get_owned_item(db: DbSession, user_id: uuid.UUID, item_id: uuid.UUID) -> Va
     item = db.scalar(select(VaultItem).where(VaultItem.id == item_id, VaultItem.user_id == user_id).with_for_update())
     if item is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Item not found")
+    if item.assigned_by is not None:
+        db.rollback()
+        detail = f"This password was given to you by {item.assigned_by}; only an admin can change it."
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail)
     return item
 
 

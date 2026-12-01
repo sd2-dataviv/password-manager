@@ -1,4 +1,8 @@
-"""Admin API for Linux machine management (password mode only, see docs/linux-user-management.md)."""
+"""Admin API for Linux machine management (docs/linux-user-management.md).
+
+Password mode: each account manages its own machines. Platform mode: admins only, sharing the
+organization's machines, signing key and activity log (app/roles.py).
+"""
 
 import uuid
 from datetime import timedelta
@@ -9,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from .. import audit
-from ..deps import AppSettings, Current, DbSession, password_mode_only
+from ..deps import AppSettings, Current, DbSession
 from ..desired_state import InvalidDocument, describe_changes, parse_document, state_message
 from ..fleet_crypto import InvalidKey, fingerprint, load_p256_public_key, trust_message, verify_signature
 from ..fleet_schemas import (
@@ -27,9 +31,10 @@ from ..fleet_schemas import (
     TrustRequest,
 )
 from ..models import AdminSigningKey, AuditEvent, EnrollmentToken, Host, HostReport, HostState, utcnow
+from ..roles import FleetOwner
 from ..security import hash_token, new_session_token
 
-router = APIRouter(prefix="/api", tags=["machines"], dependencies=[password_mode_only])
+router = APIRouter(prefix="/api", tags=["machines"])
 
 ENROLLMENT_TOKEN_PREFIX = "pme_"  # noqa: S105 (public prefix, not a secret)
 
@@ -95,32 +100,43 @@ def _host_out(
 
 
 @router.get("/signing-key", response_model=SigningKeyOut)
-def get_signing_key(current: Current, db: DbSession) -> AdminSigningKey:
-    key = _signing_key(db, current.user.id)
+def get_signing_key(current: Current, owner: FleetOwner, db: DbSession) -> AdminSigningKey:
+    key = _signing_key(db, owner)
     if key is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No signing key yet")
     return key
 
 
 @router.put("/signing-key", response_model=SigningKeyOut, status_code=status.HTTP_201_CREATED)
-def create_signing_key(body: SigningKeyCreate, current: Current, db: DbSession, request: Request) -> AdminSigningKey:
+def create_signing_key(
+    body: SigningKeyCreate, current: Current, owner: FleetOwner, db: DbSession, settings: AppSettings, request: Request
+) -> AdminSigningKey:
     """Register the admin's public signing key. Only once: agents pin it, so it cannot be replaced here."""
+    # Platform mode: the server can read vault keys, so the private key must be protected by the
+    # admins' signing passphrase instead (app/roles.py). Password mode: by the vault key.
+    if settings.auth_mode == "platform" and body.kdf_salt is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Protect the signing key with a passphrase")
+    if settings.auth_mode == "password" and body.kdf_salt is not None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The signing key is protected by your vault key")
     try:
         load_p256_public_key(body.public_key)
     except InvalidKey as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
     key = AdminSigningKey(
-        user_id=current.user.id,
+        user_id=owner,
         public_key=body.public_key,
         fingerprint=fingerprint(body.public_key),
         protected_private_key=body.protected_private_key,
+        kdf_salt=body.kdf_salt,
+        kdf_iterations=body.kdf_iterations,
         created_at=utcnow(),
     )
     db.add(key)
     audit.record(
         db,
-        user_id=current.user.id,
+        user_id=owner,
         actor="admin",
+        actor_email=current.user.email,
         action="signing_key.created",
         details={"fingerprint": key.fingerprint},
         request=request,
@@ -144,11 +160,16 @@ def _token_out(token: EnrollmentToken) -> EnrollmentTokenOut:
 
 @router.post("/hosts/enrollment-tokens", response_model=EnrollmentTokenCreated, status_code=status.HTTP_201_CREATED)
 def create_enrollment_token(
-    body: EnrollmentTokenCreate, current: Current, db: DbSession, settings: AppSettings, request: Request
+    body: EnrollmentTokenCreate,
+    current: Current,
+    owner: FleetOwner,
+    db: DbSession,
+    settings: AppSettings,
+    request: Request,
 ) -> EnrollmentTokenCreated:
-    if _signing_key(db, current.user.id) is None:
+    if _signing_key(db, owner) is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Create a signing key before adding machines")
-    hosts = db.scalar(select(func.count()).select_from(Host).where(Host.user_id == current.user.id))
+    hosts = db.scalar(select(func.count()).select_from(Host).where(Host.user_id == owner))
     if hosts is not None and hosts >= settings.max_hosts_per_user:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Machine limit reached")
 
@@ -157,7 +178,7 @@ def create_enrollment_token(
     now = utcnow()
     token = EnrollmentToken(
         id=uuid.uuid4(),
-        user_id=current.user.id,
+        user_id=owner,
         name=body.name,
         token_hash=hash_token(token_value),
         created_at=now,
@@ -166,8 +187,9 @@ def create_enrollment_token(
     db.add(token)
     audit.record(
         db,
-        user_id=current.user.id,
+        user_id=owner,
         actor="admin",
+        actor_email=current.user.email,
         action="enrollment_token.created",
         details={"name": body.name, "expires_at": token.expires_at.isoformat()},
         request=request,
@@ -177,10 +199,8 @@ def create_enrollment_token(
 
 
 @router.get("/hosts/enrollment-tokens/{token_id}", response_model=EnrollmentTokenOut)
-def get_enrollment_token(token_id: uuid.UUID, current: Current, db: DbSession) -> EnrollmentTokenOut:
-    token = db.scalar(
-        select(EnrollmentToken).where(EnrollmentToken.id == token_id, EnrollmentToken.user_id == current.user.id)
-    )
+def get_enrollment_token(token_id: uuid.UUID, current: Current, owner: FleetOwner, db: DbSession) -> EnrollmentTokenOut:
+    token = db.scalar(select(EnrollmentToken).where(EnrollmentToken.id == token_id, EnrollmentToken.user_id == owner))
     if token is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Enrollment token not found")
     return _token_out(token)
@@ -190,13 +210,13 @@ def get_enrollment_token(token_id: uuid.UUID, current: Current, db: DbSession) -
 
 
 @router.get("/hosts", response_model=list[HostOut])
-def list_hosts(current: Current, db: DbSession, settings: AppSettings) -> list[HostOut]:
+def list_hosts(current: Current, owner: FleetOwner, db: DbSession, settings: AppSettings) -> list[HostOut]:
     # One query; the database counts users so whole inventories aren't loaded (NFR-6: 500+ machines).
     user_count = func.jsonb_array_length(HostReport.inventory["users"])
     rows = db.execute(
         select(Host, user_count, HostReport.sync_status)
         .outerjoin(HostReport, HostReport.host_id == Host.id)
-        .where(Host.user_id == current.user.id)
+        .where(Host.user_id == owner)
         .order_by(func.lower(Host.name), Host.id)
     )
     return [
@@ -205,8 +225,8 @@ def list_hosts(current: Current, db: DbSession, settings: AppSettings) -> list[H
 
 
 @router.get("/hosts/{host_id}", response_model=HostDetail)
-def get_host(host_id: uuid.UUID, current: Current, db: DbSession, settings: AppSettings) -> HostOut:
-    host = _owned_host(db, current.user.id, host_id)
+def get_host(host_id: uuid.UUID, current: Current, owner: FleetOwner, db: DbSession, settings: AppSettings) -> HostOut:
+    host = _owned_host(db, owner, host_id)
     report: HostReport | None = host.report
     report_out = (
         HostReportOut.model_validate(
@@ -231,9 +251,9 @@ def _latest_state(db: DbSession, host_id: uuid.UUID) -> HostState | None:
 
 
 @router.get("/hosts/{host_id}/state", response_model=StateOut)
-def get_state(host_id: uuid.UUID, current: Current, db: DbSession) -> HostState:
+def get_state(host_id: uuid.UUID, current: Current, owner: FleetOwner, db: DbSession) -> HostState:
     """The latest signed document. The browser checks its own signature before building on it."""
-    _owned_host(db, current.user.id, host_id)
+    _owned_host(db, owner, host_id)
     state = _latest_state(db, host_id)
     if state is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No users are managed on this machine yet")
@@ -241,13 +261,15 @@ def get_state(host_id: uuid.UUID, current: Current, db: DbSession) -> HostState:
 
 
 @router.put("/hosts/{host_id}/state", response_model=StateOut, status_code=status.HTTP_201_CREATED)
-def put_state(host_id: uuid.UUID, body: StateUpload, current: Current, db: DbSession, request: Request) -> HostState:
+def put_state(
+    host_id: uuid.UUID, body: StateUpload, current: Current, owner: FleetOwner, db: DbSession, request: Request
+) -> HostState:
     """Publish the next generation. It must be signed by the admin key and be exactly current + 1."""
-    host = _owned_host(db, current.user.id, host_id, lock=True)  # serializes concurrent publishes
+    host = _owned_host(db, owner, host_id, lock=True)  # serializes concurrent publishes
     if host.trusted_at is None:
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the machine's fingerprint first")
-    signing_key = _signing_key(db, current.user.id)
+    signing_key = _signing_key(db, owner)
     if signing_key is None or not verify_signature(
         load_p256_public_key(signing_key.public_key), body.signature, state_message(body.document)
     ):
@@ -284,8 +306,9 @@ def put_state(host_id: uuid.UUID, body: StateUpload, current: Current, db: DbSes
     for action, username, details in describe_changes(old, new):
         audit.record(
             db,
-            user_id=current.user.id,
+            user_id=owner,
             actor="admin",
+            actor_email=current.user.email,
             action=action,
             host=host,
             target=username,
@@ -303,14 +326,20 @@ def put_state(host_id: uuid.UUID, body: StateUpload, current: Current, db: DbSes
 
 @router.post("/hosts/{host_id}/trust", response_model=HostOut)
 def trust_host(
-    host_id: uuid.UUID, body: TrustRequest, current: Current, db: DbSession, settings: AppSettings, request: Request
+    host_id: uuid.UUID,
+    body: TrustRequest,
+    current: Current,
+    owner: FleetOwner,
+    db: DbSession,
+    settings: AppSettings,
+    request: Request,
 ) -> HostOut:
     """The admin confirmed the agent key fingerprint shown on the machine, and signed the key."""
-    host = _owned_host(db, current.user.id, host_id, lock=True)
+    host = _owned_host(db, owner, host_id, lock=True)
     if host.trusted_at is not None:
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "Machine is already trusted")
-    signing_key = _signing_key(db, current.user.id)
+    signing_key = _signing_key(db, owner)
     if signing_key is None or not verify_signature(
         load_p256_public_key(signing_key.public_key), body.signature, trust_message(host.id, host.agent_public_key)
     ):
@@ -320,8 +349,9 @@ def trust_host(
     host.trusted_at = utcnow()
     audit.record(
         db,
-        user_id=current.user.id,
+        user_id=owner,
         actor="admin",
+        actor_email=current.user.email,
         action="host.trusted",
         host=host,
         details={"agent_key_fingerprint": host.agent_key_fingerprint},
@@ -332,13 +362,14 @@ def trust_host(
 
 
 @router.delete("/hosts/{host_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_host(host_id: uuid.UUID, current: Current, db: DbSession, request: Request) -> Response:
+def remove_host(host_id: uuid.UUID, current: Current, owner: FleetOwner, db: DbSession, request: Request) -> Response:
     """Forget the machine. Its agent token stops working; users already on the machine stay."""
-    host = _owned_host(db, current.user.id, host_id, lock=True)
+    host = _owned_host(db, owner, host_id, lock=True)
     audit.record(
         db,
-        user_id=current.user.id,
+        user_id=owner,
         actor="admin",
+        actor_email=current.user.email,
         action="host.removed",
         host=host,
         details={"hostname": host.hostname},
@@ -355,12 +386,13 @@ def remove_host(host_id: uuid.UUID, current: Current, db: DbSession, request: Re
 @router.get("/audit", response_model=list[AuditEventOut])
 def list_audit_events(
     current: Current,
+    owner: FleetOwner,
     db: DbSession,
     host_id: uuid.UUID | None = None,
     before: Annotated[int | None, Query(ge=1, description="Return events with an id below this (paging)")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[AuditEvent]:
-    stmt = select(AuditEvent).where(AuditEvent.user_id == current.user.id)
+    stmt = select(AuditEvent).where(AuditEvent.user_id == owner)
     if host_id is not None:
         stmt = stmt.where(AuditEvent.host_id == host_id)
     if before is not None:

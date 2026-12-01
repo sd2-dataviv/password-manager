@@ -401,22 +401,6 @@ def test_fr18_audit_log_is_append_only(client, admin, statement):
 # --- Sign-in mode (decision Q1) ------------------------------------------------------------
 
 
-def test_q1_machine_management_is_unavailable_in_platform_mode(client, admin):
-    app.dependency_overrides[get_settings] = lambda: Settings(auth_mode="platform")
-    try:
-        for method, path in [
-            ("get", "/api/hosts"),
-            ("get", "/api/signing-key"),
-            ("get", "/api/audit"),
-            ("post", "/api/hosts/enrollment-tokens"),
-            ("post", "/api/agent/enroll"),
-            ("get", "/api/agent/state"),
-        ]:
-            assert getattr(client, method)(path, headers=admin.headers).status_code == 404, path
-    finally:
-        app.dependency_overrides.pop(get_settings, None)
-
-
 # --- Rate limits ---------------------------------------------------------------------------
 
 

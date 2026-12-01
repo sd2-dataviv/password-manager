@@ -1462,3 +1462,14 @@ code {
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* Platform mode: the admins' signing passphrase, inside the centred empty state. */
+.passphrase-form {
+  width: min(460px, 100%);
+  justify-self: center;
+  text-align: left;
+}
+
+.passphrase-form p {
+  max-width: none;
+}

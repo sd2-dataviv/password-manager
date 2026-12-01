@@ -5,18 +5,28 @@ import { ToastProvider } from './components/Toast';
 import { Vault } from './components/Vault';
 import { authApi, createVaultApi, type Account } from './lib/api';
 import { clearCopiedSecret } from './lib/clipboard';
-import { platformSignIn, type UnlockedSession } from './lib/session';
+import {
+  NotInPlatformError,
+  forgetPlatformSession,
+  platformPasswordSignIn,
+  platformSignIn,
+  type UnlockedSession,
+} from './lib/session';
 
-/** "password": email + master password. "platform": WorkflowHub signs the user in, no form. */
+/** "password": email + master password. "platform": WorkflowHub accounts, no master password. */
 type Mode = 'detecting' | 'password' | 'platform';
 
 export default function App() {
   const [mode, setMode] = useState<Mode>('detecting');
+  // Platform mode: whether WorkflowHub's gate is in front of the app (then a token is always at hand).
+  const [gate, setGate] = useState(true);
   const [modeError, setModeError] = useState<string | null>(null);
   const [session, setSession] = useState<UnlockedSession | null>(null);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
   const [lastEmail, setLastEmail] = useState('');
   const [platformError, setPlatformError] = useState<string | null>(null);
+  // Platform mode without a token or a session to resume: show the WorkflowHub sign-in form.
+  const [needsForm, setNeedsForm] = useState(false);
   const sessionRef = useRef<UnlockedSession | null>(null);
   const signingIn = useRef(false);
 
@@ -26,8 +36,11 @@ export default function App() {
 
   const detectMode = useCallback(() => {
     setModeError(null);
-    authApi.platformMode().then(
-      (platform) => setMode(platform ? 'platform' : 'password'),
+    authApi.authMode().then(
+      (found) => {
+        setGate(found.gate);
+        setMode(found.platform ? 'platform' : 'password');
+      },
       (err: unknown) => setModeError(err instanceof Error ? err.message : 'Cannot reach the server.'),
     );
   }, []);
@@ -39,16 +52,19 @@ export default function App() {
     signingIn.current = true;
     setPlatformError(null);
     platformSignIn()
-      .then(setSession, (err: unknown) => setPlatformError(err instanceof Error ? err.message : 'Sign-in failed.'))
+      .then(setSession, (err: unknown) => {
+        if (err instanceof NotInPlatformError) setNeedsForm(true);
+        else setPlatformError(err instanceof Error ? err.message : 'Sign-in failed.');
+      })
       .finally(() => {
         signingIn.current = false;
       });
   }, []);
 
-  // Platform mode has nothing to unlock: whenever there's no session, sign in again silently.
+  // Platform mode has nothing to unlock: whenever there's no session, sign in again silently if possible.
   useEffect(() => {
-    if (mode === 'platform' && !session) signInWithPlatform();
-  }, [mode, session, signInWithPlatform]);
+    if (mode === 'platform' && !session && !needsForm) signInWithPlatform();
+  }, [mode, session, needsForm, signInWithPlatform]);
 
   /** Drop all key material from memory and return to the unlock screen (or re-sign-in, in platform mode). */
   const lock = useCallback((message?: string, { remote = true }: { remote?: boolean } = {}) => {
@@ -56,6 +72,7 @@ export default function App() {
     if (!current) return;
     sessionRef.current = null;
     if (remote) createVaultApi(current.token, () => {}).logout().catch(() => {});
+    if (current.platform) forgetPlatformSession();
     clearCopiedSecret();
     setLastEmail(current.account.email);
     setLockNotice(message ?? null);
@@ -67,9 +84,23 @@ export default function App() {
     [],
   );
 
+  const signInWithPassword = useCallback(async (email: string, password: string) => {
+    const signedIn = await platformPasswordSignIn(email, password);
+    setLockNotice(null);
+    setNeedsForm(false);
+    setSession(signedIn);
+  }, []);
+
   let screen;
   if (session) {
-    screen = <Vault session={session} onLock={lock} onAccountChange={updateAccount} />;
+    screen = (
+      <Vault
+        session={session}
+        onLock={lock}
+        onAccountChange={updateAccount}
+        onSignOut={session.platform && !gate ? () => lock('You signed out.') : undefined}
+      />
+    );
   } else if (mode === 'password') {
     screen = (
       <AuthScreen
@@ -84,7 +115,13 @@ export default function App() {
     );
   } else {
     const error = modeError ?? (mode === 'platform' ? platformError : null);
-    screen = <PlatformScreen error={error} onRetry={modeError ? detectMode : signInWithPlatform} />;
+    const form =
+      mode === 'platform' && needsForm && !modeError
+        ? { initialEmail: lastEmail, notice: lockNotice, onSignIn: signInWithPassword }
+        : undefined;
+    screen = (
+      <PlatformScreen key={lastEmail} error={error} onRetry={modeError ? detectMode : signInWithPlatform} form={form} />
+    );
   }
 
   return <ToastProvider>{screen}</ToastProvider>;

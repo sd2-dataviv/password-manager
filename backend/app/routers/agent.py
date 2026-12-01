@@ -11,7 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 
 from .. import audit
-from ..deps import AppSettings, DbSession, password_mode_only
+from ..deps import AppSettings, DbSession
 from ..desired_state import key_fingerprint
 from ..fleet_crypto import InvalidKey, fingerprint, load_p256_public_key
 from ..fleet_schemas import AgentEnrollRequest, AgentEnrollResponse, AgentReport
@@ -19,7 +19,7 @@ from ..models import AdminSigningKey, EnrollmentToken, Host, HostReport, HostSta
 from ..ratelimit import hit, rate_limit
 from ..security import hash_token, new_session_token
 
-router = APIRouter(prefix="/api/agent", tags=["agent"], dependencies=[password_mode_only])
+router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 AGENT_TOKEN_PREFIX = "pma_"  # noqa: S105 (public prefix, not a secret)
 _bearer = HTTPBearer(auto_error=False)

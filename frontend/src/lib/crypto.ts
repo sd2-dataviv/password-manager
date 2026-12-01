@@ -69,6 +69,20 @@ function unpack(envelope: string): { iv: Bytes; ciphertext: Bytes } {
   return { iv: b64decode(parts[1]), ciphertext: b64decode(parts[2]) };
 }
 
+/**
+ * A key from a passphrase (PBKDF2-SHA256), for encryptJson/decryptJson. Platform mode protects the
+ * machine signing key with one, because there the server holds every vault key.
+ */
+export async function derivePassphraseKey(passphrase: string, saltB64: string, iterations: number): Promise<CryptoKey> {
+  const base = await subtle.importKey('raw', encoder.encode(passphrase.normalize('NFKC')), 'PBKDF2', false, [
+    'deriveKey',
+  ]);
+  return subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: b64decode(saltB64), iterations }, base, AES, false, [
+    'encrypt',
+    'decrypt',
+  ]);
+}
+
 /** Platform mode: the server hands over the raw vault key. Imported non-extractable. */
 export function importVaultKey(rawB64: string): Promise<CryptoKey> {
   return subtle.importKey('raw', b64decode(rawB64), AES, false, ['encrypt', 'decrypt']);

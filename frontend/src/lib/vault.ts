@@ -20,6 +20,8 @@ export interface VaultEntry extends LoginPayload {
   revision: number;
   createdAt: string;
   updatedAt: string;
+  /** Platform mode: the admin who gave this password; the owner can read it but not change it. */
+  assignedBy: string | null;
 }
 
 export const itemAad = (id: string) => `pm:item:v1:${id}`;
@@ -29,7 +31,14 @@ export function encryptEntry(vaultKey: CryptoKey, id: string, payload: LoginPayl
 }
 
 export function toEntry(item: EncryptedItem, payload: LoginPayload): VaultEntry {
-  return { ...payload, id: item.id, revision: item.revision, createdAt: item.created_at, updatedAt: item.updated_at };
+  return {
+    ...payload,
+    id: item.id,
+    revision: item.revision,
+    createdAt: item.created_at,
+    updatedAt: item.updated_at,
+    assignedBy: item.assigned_by ?? null,
+  };
 }
 
 export async function decryptItems(

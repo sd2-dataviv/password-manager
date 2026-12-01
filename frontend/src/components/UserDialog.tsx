@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import type { HostInfo, HostReport } from '../lib/api';
+import type { AdminUser, HostInfo, HostReport } from '../lib/api';
+import { machineRef } from '../lib/assign';
 import { copySecret } from '../lib/clipboard';
 import type { AdminSigningKey } from '../lib/fleet';
 import {
@@ -14,6 +15,7 @@ import {
 } from '../lib/hostState';
 import { generatePassword } from '../lib/passwordTools';
 import { keyFingerprint, keyTypeLabel, MAX_KEYS, parseKeyList } from '../lib/sshkeys';
+import { useAssigner } from './AssignContext';
 import { Icon } from './Icon';
 import { Modal } from './Modal';
 import { PasswordField } from './PasswordField';
@@ -93,6 +95,11 @@ export function UserDialog({
   const [fingerprints, setFingerprints] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Platform admins can give the password to a platform user, read-only (and keep it current).
+  const assigner = useAssigner();
+  const [people, setPeople] = useState<AdminUser[]>([]);
+  const [holder, setHolder] = useState<string | null>(null);
+  const [assignee, setAssignee] = useState('');
 
   const asksPassword = mode.kind !== 'edit';
   // Adopting can keep the password the user already has.
@@ -127,6 +134,28 @@ export function UserDialog({
   }, [keyCheck]);
 
   const today = new Date().toISOString().slice(0, 10);
+
+  useEffect(() => {
+    if (!assigner || !asksPassword) return;
+    let live = true;
+    assigner.users().then(
+      (u) => live && setPeople(u),
+      () => {},
+    );
+    if (base) {
+      assigner.holders(machineRef(host.id, base.name)).then(
+        (copies) => {
+          if (!live || !copies.length) return;
+          setHolder(copies[0].user_id);
+          setAssignee(copies[0].user_id);
+        },
+        () => {},
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [assigner, asksPassword, base, host.id]);
 
   function toggleGroup(group: string, on: boolean) {
     setGroups((current) => (on ? [...current, group] : current.filter((g) => g !== group)));
@@ -204,6 +233,23 @@ export function UserDialog({
         password: docPassword,
         ...settings,
       });
+      if (assigner && needsPassword && (assignee || holder)) {
+        const ref = machineRef(host.id, username);
+        const login = {
+          title: vaultTitle(username, host),
+          username,
+          password,
+          notes: `Your account on ${host.hostname}.`,
+        };
+        const who = people.find((p) => p.id === (assignee || holder))?.email ?? 'the user';
+        try {
+          if (assignee) await assigner.give(ref, login, assignee);
+          else await assigner.revoke(ref);
+        } catch (err) {
+          const why = err instanceof Error ? err.message : 'unknown error';
+          notify(`The password was set, but updating ${who}’s copy failed: ${why}`, 'error');
+        }
+      }
       onClose();
     } catch (err) {
       if (undo) await undo().catch(() => notify('The vault entry could not be undone.', 'error'));
@@ -528,6 +574,22 @@ export function UserDialog({
             <input type="checkbox" checked={saveTyped} onChange={(e) => setSaveTyped(e.target.checked)} />
             <span>Save it in my vault as “{vaultTitle(name.trim() || 'username', host)}”</span>
           </label>
+        )}
+        {needsPassword && assigner && people.length > 0 && (
+          <div className="field">
+            <label htmlFor="user-assignee">Give this password to</label>
+            <select id="user-assignee" value={assignee} onChange={(e) => setAssignee(e.target.value)}>
+              <option value="">Nobody</option>
+              {people.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.email}
+                </option>
+              ))}
+            </select>
+            <p className="meta">
+              It appears in their vault, read-only, and is replaced whenever you set a new password here.
+            </p>
+          </div>
         )}
 
         {error && (

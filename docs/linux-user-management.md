@@ -292,7 +292,9 @@ The final confirmation step matters. Without it, a compromised server could hand
 ### 5.3 Sign-in modes
 
 - **Password mode** (email + master password): every guarantee above holds.
-- **Platform (WorkflowHub) mode:** the server holds the vault key, and so could also reach the admin signing key. In that mode the protections against a compromised server **do not apply**. For this reason the feature is enabled in password mode only (decision Q1).
+- **Platform (WorkflowHub) mode:** the server holds every vault key, so vaults are not zero-knowledge there. Machine management is available to the **admins** listed in `PM_ADMIN_EMAILS` (decision Q1, revised). The admins share one machine fleet and one signing key. That key is encrypted in the browser with a key derived from a separate **signing passphrase** (PBKDF2-SHA256, 600,000 iterations), not with a vault key, so the database plus `PM_SECRET_KEY` is not enough to sign changes. Machines still accept only signed documents.
+  - What this does **not** protect against: a server that is compromised while admins use it can send the browser modified JavaScript that captures the passphrase. In password mode the same is true of the master password, but here the server also holds every vault key. Treat the WorkflowHub deployment as trusted infrastructure.
+  - The agent API (`/api/agent/*`) must reach the app without WorkflowHub's sign-in gate in front of it, because agents have no platform session. The gate turned out to redirect every request without a browser session, so the WorkflowHub upload runs without it (`PM_PLATFORM_GATE=false`). That puts the whole app, not just the agent API, directly on the internet. Every route already checked its own session or token, so the gate was a layer in front, never the access control. Check after each deployment that `/api/agent/state` answers `401`, not a redirect (README, *WorkflowHub deployment*).
 
 ---
 
@@ -338,6 +340,7 @@ Each milestone ends with passing CI, a demo on a real Ubuntu VM, and your sign-o
 | **M2: Users & passwords** ✅ done | Signed documents end to end; create, lock, unlock and delete users; shell; passwords (generate, save to vault, SHA-512-crypt, sealing); force change; rotation | FR-4–6, FR-12–13, FR-17 |
 | **M3: Access** ✅ built, awaiting sign-off | `sudo`, groups and managed groups, SSH keys, expiry and aging, local safety settings | FR-7–11, FR-20 |
 | **M4: Drift, adoption, release** ✅ built, awaiting sign-off | Drift detection and resolution, adopting existing users, bulk apply, `.deb` packaging in CI, operator docs | FR-14–16, FR-19 |
+| **WorkflowHub roles** ✅ built, awaiting sign-off | Platform mode: admins and users, admins open and edit every vault, read-only passwords given to users, machine management for admins behind a signing passphrase | Q1 (revised) |
 
 **Deployment:** the server ships through the existing Docker/Caddy stack. The agent is installed with `sudo apt install ./pm-agent_<version>_all.deb`, followed by the enrollment command from the UI. Machines only need outbound HTTPS access to the app URL.
 
@@ -397,13 +400,30 @@ What was built, and where it differs in detail from the design above:
 | Agent version | `agent/pm_agent/__init__.py` | 0.4.0. The machine page explains that agent 0.3 can't adopt users or report drift; everything else keeps working on it. |
 | Tests | `agent/tests/test_drift.py`, `backend/tests/test_host_state.py`, `frontend/src/lib/hostState.test.ts`, `agent/e2e/test_drift_e2e.py` | Agent tests make real hand changes with `usermod`, `gpasswd`, `chage`, `userdel` and `groupdel` in Ubuntu 22.04 and 24.04. They check each one is reported and left alone, then that re-apply, accept, re-create and stop managing all end with no drift. In the end-to-end test, an admin finds shell and `sudo` changed by hand, re-applies, then accepts a later change; re-creates a deleted user, who can log in with the same password; and adopts a hand-made user with their key, then takes the key away. |
 
+### 8.5 WorkflowHub roles implementation notes
+
+Requested on 2026-12-01: in platform mode, users can only read their own passwords, and admins can see and control everything.
+
+| Area | Where | Notes |
+| --- | --- | --- |
+| Roles | `backend/app/roles.py`, `config.py` | Password mode: every account is its own `owner`. Platform mode: `admin` if the account's WorkflowHub email is in `PM_ADMIN_EMAILS` (comma-separated, case-insensitive), otherwise `user`. The role is checked on every request, against the email that WorkflowHub last sent, so removing someone from the list takes effect on their next request. Sign-in returns the role so the browser can show the right sections. |
+| Shared fleet | `roles.py`, `routers/hosts.py` | In platform mode the machines, enrollment tokens, signing key and audit log belong to one internal organization account (`platform_id` `__organization__`), not to whichever admin created them. WorkflowHub ids starting with `__` are refused at sign-in. Every audit event records the admin's email (`audit_events.actor_email`), and Activity shows it. Users get 403 on all of `/api/hosts`, `/api/signing-key` and `/api/audit`. |
+| Signing passphrase | `frontend/src/lib/fleet.ts`, `crypto.ts`, `components/Machines.tsx` | The first admin chooses it (at least 12 characters, with the strength meter). The private key is encrypted with AES-256-GCM under a PBKDF2-SHA256 key (600,000 iterations, random salt), and the server stores only the ciphertext, salt and iteration count. Each admin enters the passphrase once per page load; it is never sent to the server or stored. The server requires the passphrase fields in platform mode and refuses them in password mode. |
+| Admin vault access | `backend/app/routers/admin.py`, `components/Users.tsx` | **Users** lists everyone who has signed in, with their counts. Opening a vault fetches that user's vault key and items (`vault.opened` in the audit log). The admin's browser decrypts, and encrypts any changes with the user's key, so items stay in the same format. Creating, changing and deleting items are audited (`vault.item_created`, `vault.item_updated`, `vault.item_deleted`) without any item content. |
+| Read-only passwords | `vault_items.assigned_by`, `routers/vault.py`, `EntryDialog.tsx`, `EntryRow.tsx` | An item an admin gives a user is marked with the admin's email. The user sees it with a *From admin* badge and can read and copy it; the vault API refuses to change or delete it (403). Admins choose per item whether it is read-only. |
+| Machine passwords | `frontend/src/lib/assign.ts`, `UserDialog.tsx`, `MachinePage.tsx` | When setting a Linux user's password, an admin can **give** it to one platform user. The copy is tagged `machine:<host id>:<username>` (`vault_items.assigned_ref`), so a new password replaces it, giving it to someone else moves it, and deleting the Linux user removes it. |
+| Agents | `routers/agent.py` | The agent API now runs in both modes. Agents authenticate with their own tokens, never with a platform session. |
+| Without the gate | `routers/platform_auth.py`, `frontend/src/lib/session.ts`, `components/PlatformScreen.tsx`, `workflow/docker-compose.yml` | `PM_PLATFORM_GATE=false` makes `/api/auth/platform-config` answer `sso_enabled: false` (and `platform: true` for our frontend). People arrive with `#sso_token` from WorkflowHub's **Open**, or sign in with their WorkflowHub email and password (`POST /api/auth/platform-login`, which calls the auth service's `/users/login` and is rate-limited like other sign-ins). A tab keeps its app session token in `sessionStorage`, so a reload resumes it (`GET /api/auth/platform-session`); the WorkflowHub token is never stored. A newer WorkflowHub token replaces the saved session and ends the old one. Without the gate there is a **Sign out** button, which ends the session on the server. |
+| Migration | `20261201_c3a8f1d6e2b9` | Adds `vault_items.assigned_by` and `assigned_ref`, `admin_signing_keys.kdf_salt` and `kdf_iterations`, and `audit_events.actor_email`. |
+| Tests | `backend/tests/test_platform_roles.py`, `test_platform.py`, `frontend/src/lib/assign.test.ts`, `fleet.test.ts`, `platformSession.test.ts` | Roles from the configured emails (and following a changed email), 403 for users everywhere admin-only, one fleet shared by two admins with each one named in the audit log, passphrase rules per mode, admins reading and editing a vault with every step logged, read-only items, users unable to mark their own items, reserved ids, giving, moving and taking back a machine password, and, without the gate: email and password sign-in, resuming after a reload, ending at sign-out or the idle limit, and a new WorkflowHub token taking over. |
+
 ## 9. Decisions
 
 Answered by the admin on 2026-11-28.
 
 | # | Question | Decision |
 | --- | --- | --- |
-| Q1 | Which sign-in modes get this feature? | **Password mode only** (email + master password). In platform (WorkflowHub) mode the server could forge changes ([Section 5.3](#53-sign-in-modes)), so the feature's API and UI are disabled there. |
+| Q1 | Which sign-in modes get this feature? | Originally **password mode only**. **Revised on 2026-12-01:** also platform (WorkflowHub) mode, for the admins in `PM_ADMIN_EMAILS`, with the signing key protected by a separate signing passphrase. Admins can read and edit all vaults; users have their own vault plus read-only passwords given to them ([Section 5.3](#53-sign-in-modes), [8.5](#85-workflowhub-roles-implementation-notes)). |
 | Q2 | What happens on drift? | **Report and ask** (FR-16). The machine is never overwritten automatically. |
 | Q3 | Default local allow-list of groups | `sudo`, `docker`, `adm`, `users`, plus app-managed groups |
 | Q4 | Deleting a user | **Keep the home directory** by default |
