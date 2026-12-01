@@ -302,9 +302,10 @@ def test_user_recreated_by_hand_is_left_alone(names):
     results = h.apply([doc_user(alice, locked=True)])
     assert results[alice]["status"] == "failed" and "re-created" in results[alice]["error"]
     assert shadow(alice)[7] != "0"  # not locked
+    # Deleting it in the app only stops managing it (milestone 4): the other person stays.
     results = h.apply([], [{"name": alice, "remove_home": True, "kill_sessions": True, "since": 3}])
-    assert results[alice]["status"] == "failed"
-    assert passwd(alice) is not None
+    assert results[alice]["status"] == "applied" and alice not in h.managed
+    assert passwd(alice)[2] == "4321"
 
 
 def test_user_deleted_by_hand_is_not_recreated(names):

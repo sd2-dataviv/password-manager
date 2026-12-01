@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ]; then
+    # The agent's key and enrollment. Users and groups it created stay on the machine;
+    # remove the machine in the app as well.
+    rm -rf /var/lib/pm-agent
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+exit 0

@@ -2,9 +2,9 @@
 
 import uuid
 from datetime import date, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
 # base64 DER SubjectPublicKeyInfo of a P-256 key is 91 bytes (124 base64 chars); allow some slack.
 PublicKey = Annotated[str, StringConstraints(min_length=40, max_length=200, pattern=r"^[A-Za-z0-9+/]+={0,2}$")]
@@ -20,6 +20,8 @@ ShortText = Annotated[str, StringConstraints(max_length=64, pattern=r"^[^\x00-\x
 Hostname = Annotated[str, StringConstraints(min_length=1, max_length=253, pattern=r"^[A-Za-z0-9._-]+$")]
 LinuxName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,31}\$?$")]
 PathText = Annotated[str, StringConstraints(max_length=4096, pattern=r"^[^\x00-\x1f\x7f]*$")]
+# A public key line as found on a machine (agents report only keys they would accept).
+ReportedKey = Annotated[str, StringConstraints(max_length=16_384, pattern=r"^[^\x00-\x1f\x7f]+$")]
 
 
 # --- Admin signing key ---------------------------------------------------------------------
@@ -77,8 +79,12 @@ class InventoryUser(BaseModel):
     password_set: bool = False
     account_expires: date | None = None
     password_max_days: Annotated[int, Field(ge=0, le=99_999)] | None = None
+    password_warn_days: Annotated[int, Field(ge=0, le=99_999)] | None = None
     # None when ~/.ssh/authorized_keys is missing or unsafe to read.
     ssh_key_count: Annotated[int, Field(ge=0, le=10_000)] | None = None
+    # Agent 0.4+: the keys themselves (public), so a user can be adopted with them. None when
+    # unreadable or over the report's size budget.
+    ssh_keys: Annotated[list[ReportedKey], Field(max_length=100)] | None = None
     # True for users this agent created (and so may change).
     managed: bool = False
 
@@ -97,6 +103,26 @@ class AgentLimits(BaseModel):
     groups: Annotated[list[LinuxName], Field(max_length=200)] = []
     # Allowed shells that are also installed.
     shells: Annotated[list[PathText], Field(max_length=50)] = []
+    # never_touch: users the app may not adopt or change (agent 0.4+).
+    protected: Annotated[list[LinuxName], Field(max_length=500)] = []
+
+
+DriftField = Literal[
+    "exists", "uid", "gid", "gecos", "shell", "locked", "expires", "max_days", "warn_days", "sudo", "groups", "ssh_keys"
+]
+
+
+class DriftItem(BaseModel):
+    """One setting that no longer matches what the agent applied (FR-15)."""
+
+    field: DriftField
+    expected: Any = None
+    actual: Any = None
+
+
+class InventoryDrift(BaseModel):
+    users: Annotated[dict[LinuxName, Annotated[list[DriftItem], Field(max_length=20)]], Field(max_length=2_000)] = {}
+    groups: Annotated[dict[LinuxName, Annotated[list[DriftItem], Field(max_length=5)]], Field(max_length=500)] = {}
 
 
 class Inventory(BaseModel):
@@ -106,6 +132,12 @@ class Inventory(BaseModel):
     groups: Annotated[list[InventoryGroup], Field(max_length=500)] = []
     # Reported by agent 0.3+.
     limits: AgentLimits | None = None
+    # Reported by agent 0.4+: only users and groups with drift are listed.
+    drift: InventoryDrift | None = None
+
+
+# How a machine is doing overall, for the machines list.
+SyncSummary = Literal["synced", "pending", "failed", "drift", "refused"]
 
 
 class HostOut(BaseModel):
@@ -126,6 +158,8 @@ class HostOut(BaseModel):
     desired_generation: int
     online: bool
     user_count: int | None
+    # None until the machine has reported.
+    sync: SyncSummary | None = None
 
 
 class UserResult(BaseModel):
@@ -262,6 +296,10 @@ class DocUser(_Strict):
     expires: date | None = None
     max_days: Annotated[int, Field(ge=1, le=99_999)] | None = None
     warn_days: Annotated[int, Field(ge=0, le=99_999)] | None = None
+    # Version 3 (milestone 4): take over an existing user (FR-14), and the generation in which
+    # the admin asked to make the machine match this user again after drift (FR-16).
+    adopted: StrictBool = False
+    reapply: Annotated[int, Field(ge=1)] | None = None
 
     @model_validator(mode="after")
     def _check_access(self) -> "DocUser":
@@ -279,6 +317,8 @@ class DocGroup(_Strict):
 
     name: GroupName
     gid: Annotated[int, Field(ge=1000, le=59_999)] | None = None
+    # Version 3: re-create the group if it was deleted on the machine (FR-16).
+    reapply: Annotated[int, Field(ge=1)] | None = None
 
 
 class DocDeleted(_Strict):
@@ -292,10 +332,11 @@ class DocDeleted(_Strict):
 
 
 _V1_USER_FIELDS = {"name", "gecos", "shell", "create_home", "locked", "password"}
+_V3_FIELDS = {"adopted", "reapply"}
 
 
 class DesiredState(_Strict):
-    v: Literal[1, 2]
+    v: Literal[1, 2, 3]
     host_id: uuid.UUID
     generation: Annotated[int, Field(ge=1)]
     issued_at: datetime
@@ -309,6 +350,8 @@ class DesiredState(_Strict):
             "groups" in self.model_fields_set or any(u.model_fields_set - _V1_USER_FIELDS for u in self.users)
         ):
             raise ValueError("version 1 documents have no access settings or groups")
+        if self.v < 3 and any(x.model_fields_set & _V3_FIELDS for x in [*self.users, *self.groups]):
+            raise ValueError("adopted and reapply need a version 3 document")
         names = [u.name for u in self.users] + [d.name for d in self.deleted]
         if len(names) != len(set(names)):
             raise ValueError("each username may appear only once")

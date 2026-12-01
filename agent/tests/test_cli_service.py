@@ -121,6 +121,7 @@ def enrolled_agent(server, insecure_config, tmp_path):
         collect=lambda **_: users,
         os_release=lambda: ("Ubuntu", "24.04"),
         clock=lambda: now[0],
+        drift_check=lambda *_a, **_k: {"users": {}, "groups": {}},
     )
     return agent, now, users
 

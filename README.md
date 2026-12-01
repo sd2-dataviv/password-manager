@@ -14,7 +14,7 @@ It uses **zero-knowledge** encryption. Every credential is encrypted in the brow
 - Auto-lock after 15 minutes of inactivity. Reloading the page also locks the vault, because keys exist only in memory.
 - Change master password. This re-wraps the vault key and signs out other devices.
 - Dark mode, keyboard shortcut (`/` to search), responsive layout
-- **Ubuntu machine management** (in progress): enroll Ubuntu 22.04/24.04 machines; create, lock, unlock and delete their local users; set, rotate and store their passwords; and manage their `sudo` rights, groups, SSH keys and expiry. Drift handling and adopting existing users follow in milestone 4. See [Managing Ubuntu machines](#managing-ubuntu-machines).
+- **Ubuntu machine management** (in progress): enroll Ubuntu 22.04/24.04 machines; create, lock, unlock and delete their local users; set, rotate and store their passwords; manage their `sudo` rights, groups, SSH keys and expiry; adopt users that already exist; review changes made on a machine by hand; and add a user to many machines at once. See [Managing Ubuntu machines](#managing-ubuntu-machines).
 
 ## Security design
 
@@ -58,10 +58,11 @@ backend/
   tests/                    pytest suite (schema built through the migrations)
 agent/                      pm-agent, installed on each managed Ubuntu machine
   pm_agent/                 enroll / run / status (Python stdlib + python3-cryptography)
-  packaging/                launcher, hardened systemd unit, default agent.conf
-  install.sh                installs from a checkout (a .deb follows in milestone 4)
+  packaging/                launcher, hardened systemd unit, default agent.conf, .deb build
+  install.sh                installs from a checkout without the .deb
   tests/  e2e/              unit tests (run in Ubuntu containers), real server + agent end-to-end
 docs/linux-user-management.md   requirements, design, threat model and milestones
+docs/agent-operations.md        operator guide: install, configure, drift, upgrade, remove
 frontend/
   src/lib/crypto.ts         all client-side cryptography (Web Crypto API)
   src/lib/fleet.ts          admin signing key, machine fingerprints and trust signatures
@@ -171,25 +172,27 @@ Available in email + master password mode only. In WorkflowHub mode the server h
 
 A small agent runs on each machine. It connects **out** to the app over HTTPS, so no ports are opened on the machine. Changes are signed in your browser with a key kept in your encrypted vault, and the agent only accepts changes signed with that key, so even a compromised server cannot change your machines.
 
-**What works now (milestones 1–3):** enroll machines and confirm their keys; see their local users and groups; create users with a full name, shell and optional home directory; set passwords (generated and saved in your vault as `user@machine`, or typed, at least 12 characters), optionally forcing a change at next login; rotate passwords; give users `sudo` and the groups the machine allows, or groups the app creates; manage their SSH keys (keys added on the machine by hand are kept); set an account expiry date and a maximum password age; lock users (blocks passwords and SSH keys) and unlock them; delete users (keeping their home directory unless you choose otherwise); and review everything in the audit log. Only users created from the app are changed; existing users are shown read-only.
+**What works now (milestones 1–4):** enroll machines and confirm their keys; see their local users and groups; create users with a full name, shell and optional home directory; set passwords (generated and saved in your vault as `user@machine`, or typed, at least 12 characters), optionally forcing a change at next login; rotate passwords; give users `sudo` and the groups the machine allows, or groups the app creates; manage their SSH keys (keys added on the machine by hand are kept); set an account expiry date and a maximum password age; lock users (blocks passwords and SSH keys) and unlock them; delete users (keeping their home directory unless you choose otherwise); and review everything in the audit log. Existing users are left alone until you **adopt** them. If someone changes a managed user on the machine by hand, the app shows *Changed on machine*. Nothing is overwritten until you choose to re-apply the app's settings or keep the machine's. **Add user to machines** creates the same user on several machines, each with its own password.
 
 Passwords are hashed (SHA-512-crypt) in your browser and the hash is encrypted so that only the target machine can read it.
 
 1. In the app, open **Machines**, choose **Create signing key** (needed once), then **Add machine**.
-2. On the Ubuntu machine, copy this repository's `agent/` folder and run `sudo ./install.sh`.
+2. Build the agent package (`sh agent/packaging/build-deb.sh`, or download `pm-agent-deb` from CI), copy it to the Ubuntu machine and run `sudo apt install ./pm-agent_*_all.deb`.
 3. Run the `sudo pm-agent enroll …` command the app shows. It works once and expires after an hour.
 4. Type the **agent key fingerprint** the command printed into the app. This works like accepting an SSH host key.
 5. Start the agent: `sudo systemctl enable --now pm-agent`. Its logs are in `journalctl -u pm-agent`.
 
 Local settings, such as which groups and shells the app may use and which users it must never touch, are in `/etc/pm-agent/agent.conf` on each machine (`[safety]`: `allowed_groups`, `allowed_shells`, `never_touch`). The app offers only what a machine allows, and the agent refuses anything else even if the server asks for it.
 
-**Upgrading the agent:** copy the new `agent/` folder, run `sudo ./install.sh`, then `sudo systemctl daemon-reload && sudo systemctl restart pm-agent`. Agent 0.3 is needed for `sudo`, groups, keys and expiry; the machine page says when a machine's agent is too old. To test against a development server over plain `http://`, set `allow_insecure_http = true` there.
+**Upgrading the agent:** install the new package with `sudo apt install ./pm-agent_<version>_all.deb`; it restarts the agent and keeps `agent.conf`. (Machines set up with `install.sh`: copy the new `agent/` folder, run `sudo ./install.sh`, then `sudo systemctl daemon-reload && sudo systemctl restart pm-agent`.) Agent 0.3 is needed for `sudo`, groups, keys and expiry, and 0.4 for adoption and drift; the machine page says when a machine's agent is too old. To test against a development server over plain `http://`, set `allow_insecure_http = true` there.
+
+Installing, configuring, troubleshooting and removing the agent are covered in the [operator guide](docs/agent-operations.md).
 
 Agent checks:
 
 ```bash
 docker build -f agent/tests/Dockerfile --build-arg UBUNTU=24.04 -t pm-agent-test agent && docker run --rm pm-agent-test
-cd backend && PM_E2E=1 PM_E2E_UBUNTU=24.04 python -m pytest ../agent/e2e   # real server + agent (uses its own vault_e2e DB)
+cd backend && PM_E2E=1 PM_E2E_UBUNTU=24.04 python -m pytest ../agent/e2e   # real server + agent from the .deb (own vault_e2e DB)
 ```
 
 ## Configuration reference

@@ -37,7 +37,7 @@ export function GroupDialog({ host, desired, report, onSubmit, onClose }: GroupD
     }
     setBusy(true);
     try {
-      await onSubmit({ name: groupName, gid: number });
+      await onSubmit({ name: groupName, gid: number, reapply: null });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save the group.');

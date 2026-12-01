@@ -100,6 +100,9 @@ def make_doc(host_id: str, generation: int, users=(), deleted=(), groups=(), *, 
     }
     if version >= 2:
         doc["groups"] = [g if isinstance(g, dict) else {"name": g, "gid": None} for g in groups]
+    if version >= 3:  # milestone 4: adoption and re-apply, off unless a test sets them
+        doc["users"] = [{"adopted": False, "reapply": None, **u} for u in doc["users"]]
+        doc["groups"] = [{"reapply": None, **g} for g in doc["groups"]]
     return json.dumps(doc, separators=(",", ":"))
 
 

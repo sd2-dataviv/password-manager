@@ -1,16 +1,29 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError, type HostInfo, type HostReport, type HostStateRecord, type InventoryUser } from './api';
+import {
+  ApiError,
+  type DriftItem,
+  type HostInfo,
+  type HostReport,
+  type HostStateRecord,
+  type InventoryUser,
+} from './api';
 import { generateVaultKey } from './crypto';
 import { b64encode } from './encoding';
 import { createSigningKey, fingerprint, signText, trustMessage, verifyText, type AdminSigningKey } from './fleet';
 import {
   emptyState,
+  acceptDrift,
+  adoptProblem,
+  agentHasDrift,
   agentIsOutdated,
+  documentText,
   groupNameProblem,
   groupSyncState,
   loadDesiredState,
   nextState,
   NO_ACCESS,
+  reapplyUser,
+  userFromMachine,
   publishState,
   sealNewPassword,
   stateMessage,
@@ -89,7 +102,9 @@ describe('desired state', () => {
     await publishState(api, key, first);
 
     const record = api.records[0];
-    expect(record.document).toBe(JSON.stringify(first));
+    expect(record.document).toBe(documentText(first));
+    expect(JSON.parse(record.document).v).toBe(2); // nothing from version 3 used yet
+    expect(record.document).not.toContain('reapply');
     // The exact text is signed with the domain prefix the server and agent check.
     expect(await verifyText(key.publicKey, record.signature, `pm:state:v1\n${record.document}`)).toBe(true);
     expect(await loadDesiredState(api, HOST_ID, key)).toEqual(first);
@@ -187,9 +202,13 @@ describe('desired state', () => {
   });
 
   it('adds and deletes managed groups, taking members out first', () => {
-    let doc = nextState(emptyState(HOST_ID), { kind: 'putGroup', group: { name: 'deploy', gid: null } }, null);
+    let doc = nextState(
+      emptyState(HOST_ID),
+      { kind: 'putGroup', group: { name: 'deploy', gid: null, reapply: null } },
+      null,
+    );
     doc = nextState(doc, { kind: 'put', user: user('alice', { groups: ['deploy', 'docker'], sudo: true }) }, null);
-    expect(doc.groups).toEqual([{ name: 'deploy', gid: null }]);
+    expect(doc.groups).toEqual([{ name: 'deploy', gid: null, reapply: null }]);
     doc = nextState(doc, { kind: 'deleteGroup', name: 'deploy' }, null);
     expect(doc.groups).toEqual([]);
     expect(doc.users[0]).toMatchObject({ groups: ['docker'], sudo: true });
@@ -197,7 +216,7 @@ describe('desired state', () => {
   });
 
   it('checks new group names', () => {
-    const doc: DesiredState = { ...emptyState(HOST_ID), groups: [{ name: 'deploy', gid: null }] };
+    const doc: DesiredState = { ...emptyState(HOST_ID), groups: [{ name: 'deploy', gid: null, reapply: null }] };
     const r: HostReport = {
       ...report(1, [inv('alice')]),
       inventory: {
@@ -216,7 +235,11 @@ describe('desired state', () => {
   });
 
   it('works out each group’s status from the report', () => {
-    const doc: DesiredState = { ...emptyState(HOST_ID), generation: 2, groups: [{ name: 'deploy', gid: null }] };
+    const doc: DesiredState = {
+      ...emptyState(HOST_ID),
+      generation: 2,
+      groups: [{ name: 'deploy', gid: null, reapply: null }],
+    };
     const detail = (r: HostReport | null) => ({ report: r }) as never;
     const withGroups = (groups: { name: string; managed: boolean }[], results: HostReport['results'] = null) => ({
       ...report(2, [], results),
@@ -273,5 +296,103 @@ describe('sealNewPassword', () => {
     await expect(sealNewPassword(swapped, key, 'alice', 'Correct-horse-battery-42', false)).rejects.toThrow(
       /confirmed/,
     );
+  });
+});
+
+describe('milestone 4: drift and adoption', () => {
+  const drifted = (items: DriftItem[]) =>
+    ({
+      report: {
+        ...report(3, [inv('alice')]),
+        inventory: { users: [inv('alice')], drift: { users: { alice: items }, groups: {} } },
+      },
+    }) as never;
+
+  it('publishes version 3 only once re-apply or adoption is used', async () => {
+    const key = await adminKey();
+    const api = memoryApi();
+    let doc = nextState(emptyState(HOST_ID), { kind: 'put', user: user('alice') }, null);
+    expect(doc.v).toBe(2);
+    doc = nextState(doc, { kind: 'put', user: reapplyUser(doc.users[0], doc) }, null);
+    expect(doc.v).toBe(3);
+    expect(doc.users[0].reapply).toBe(doc.generation);
+    await publishState(api, key, doc);
+    expect(JSON.parse(api.records[0].document).users[0]).toMatchObject({ adopted: false, reapply: 2 });
+    expect(await loadDesiredState(api, HOST_ID, key)).toEqual(doc);
+  });
+
+  it('reports drift as the user status, after pending and failures', () => {
+    const doc: DesiredState = { ...emptyState(HOST_ID), generation: 3, users: [user('alice')] };
+    const items: DriftItem[] = [{ field: 'shell', expected: '/bin/bash', actual: '/bin/zsh' }];
+    expect(syncState('alice', doc, drifted(items))).toEqual({ state: 'drift', items });
+    expect(syncState('alice', { ...doc, generation: 4 }, drifted(items))).toEqual({ state: 'pending' });
+  });
+
+  it('accepting takes the machine values and asks for a re-apply', () => {
+    const doc: DesiredState = { ...emptyState(HOST_ID), generation: 7, users: [user('alice', { sudo: true })] };
+    const accepted = acceptDrift(
+      doc.users[0],
+      [
+        { field: 'gecos', expected: '', actual: 'Alice Doe,Room 1,,' },
+        { field: 'shell', expected: '/bin/bash', actual: '/bin/zsh' },
+        { field: 'sudo', expected: true, actual: false },
+        { field: 'groups', expected: [], actual: ['users', 'docker'] },
+        { field: 'expires', expected: null, actual: '2030-01-01' },
+        { field: 'max_days', expected: 90, actual: null },
+        { field: 'ssh_keys', expected: ['a'], actual: null }, // unreadable: kept as it is
+      ],
+      doc,
+    );
+    expect(accepted).toMatchObject({
+      gecos: 'Alice Doe',
+      shell: '/bin/zsh',
+      sudo: false,
+      groups: ['docker', 'users'],
+      expires: '2030-01-01',
+      max_days: null,
+      ssh_keys: [],
+      reapply: 8,
+    });
+  });
+
+  it('adopts an existing user as it is, and knows who can’t be adopted', () => {
+    const doc: DesiredState = { ...emptyState(HOST_ID), groups: [{ name: 'deploy', gid: null, reapply: null }] };
+    const local = {
+      ...inv('bob', false),
+      gecos: 'Bob Builder,,,',
+      shell: '/bin/zsh',
+      groups: ['bob', 'sudo', 'docker', 'deploy', 'lxd'],
+      locked: false,
+      password_set: true,
+      account_expires: null,
+      password_max_days: 99999,
+      password_warn_days: 7,
+      ssh_keys: ['ssh-ed25519 AAAA bob@laptop'],
+    } as InventoryUser;
+    const r: HostReport = {
+      ...report(1, [local]),
+      inventory: { users: [local], limits: { groups: ['sudo', 'docker'], shells: ['/bin/zsh'], protected: ['ops'] } },
+    };
+    expect(userFromMachine(local, doc, r)).toEqual({
+      name: 'bob',
+      gecos: 'Bob Builder',
+      shell: '/bin/zsh',
+      create_home: true,
+      locked: false,
+      password: null,
+      sudo: true,
+      groups: ['deploy', 'docker'], // lxd isn't one the app may manage; bob is his own group
+      ssh_keys: ['ssh-ed25519 AAAA bob@laptop'],
+      expires: null,
+      max_days: null,
+      warn_days: 7,
+      adopted: true,
+      reapply: null,
+    });
+    expect(adoptProblem(local, doc, r)).toBeNull();
+    expect(adoptProblem({ ...local, name: 'ops' }, doc, r)).toMatch(/Protected/);
+    expect(adoptProblem({ ...local, name: 'Bob' }, doc, r)).toMatch(/can’t be managed/);
+    expect(adoptProblem({ ...local, managed: true }, doc, r)).toMatch(/Already/);
+    expect(['0.3.1', '0.4.0'].map(agentHasDrift)).toEqual([false, true]);
   });
 });

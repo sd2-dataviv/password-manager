@@ -95,6 +95,26 @@ jobs:
             cd /src && ./install.sh
             systemd-analyze verify /etc/systemd/system/pm-agent.service
             pm-agent --version'
+      - name: The .deb package installs, keeps agent.conf on upgrade, and purges cleanly
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD/agent:/src:ro" -v "$PWD/dist:/out" ubuntu:${{ matrix.ubuntu }} sh -ec '
+            cp -r /src /tmp/agent && sh /tmp/agent/packaging/build-deb.sh /out
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd /out/pm-agent_*_all.deb >/dev/null
+            systemd-analyze verify /usr/lib/systemd/system/pm-agent.service
+            pm-agent --version
+            echo "never_touch = ops" >> /etc/pm-agent/agent.conf
+            DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold /out/pm-agent_*_all.deb
+            grep -q "never_touch = ops" /etc/pm-agent/agent.conf
+            apt-get purge -y -qq pm-agent
+            ! test -e /usr/lib/pm-agent && ! test -e /var/lib/pm-agent'
+      - name: Keep the package
+        if: matrix.ubuntu == '24.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pm-agent-deb
+          path: dist/pm-agent_*_all.deb
 
   e2e:
     name: end-to-end (Ubuntu ${{ matrix.ubuntu }})

@@ -37,6 +37,17 @@ export function describeEvent(e: AuditEvent): string {
     }
     case 'user.deleted':
       return `User ${e.target} deleted from ${machine}${e.details.remove_home ? ' with their home directory' : ''}`;
+    case 'user.adopted':
+      return `User ${e.target} on ${machine} adopted: now managed from here`;
+    case 'group.reapplied':
+      return `Group ${e.target} re-created on ${machine}`;
+    case 'drift.detected': {
+      const items = Array.isArray(e.details.items) ? (e.details.items as { field?: unknown }[]) : [];
+      const fields = items.map((i) => str(i.field).replace('_', ' ')).filter(Boolean);
+      const kind = e.details.kind === 'group' ? 'Group' : 'User';
+      if (fields.includes('exists')) return `${kind} ${e.target} was deleted on ${machine} by hand`;
+      return `${kind} ${e.target} was changed on ${machine} by hand: ${fields.join(', ')}`;
+    }
     case 'group.created':
       return `Group ${e.target} created on ${machine}`;
     case 'group.deleted':

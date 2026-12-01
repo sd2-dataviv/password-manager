@@ -1,0 +1,10 @@
+pm-agent: local user management for the password manager
+
+  Enroll:     run the command shown in the app (Machines > Add machine), then
+              sudo systemctl enable --now pm-agent
+  Settings:   /etc/pm-agent/agent.conf (allowed groups and shells, never_touch)
+  State:      /var/lib/pm-agent (the agent's key and enrollment; keep it private)
+  Logs:       journalctl -u pm-agent
+  Status:     sudo pm-agent status
+
+Operator guide: https://github.com/sd2-dataviv/password-manager/blob/main/docs/agent-operations.md

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Install pm-agent from a source checkout (until the .deb package arrives in milestone 4).
+# Install pm-agent from a source checkout. For machines, prefer the .deb package:
+#   sh packaging/build-deb.sh && sudo apt install ./dist/pm-agent_*_all.deb
 #   sudo ./install.sh
 set -eu
 

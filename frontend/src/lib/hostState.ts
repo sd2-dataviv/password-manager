@@ -5,7 +5,15 @@
  *
  * The server checks the structure too, but it can't sign, so it can't change anything.
  */
-import { ApiError, type HostDetail, type HostInfo, type HostReport, type VaultApi } from './api';
+import {
+  ApiError,
+  type DriftItem,
+  type HostDetail,
+  type HostInfo,
+  type HostReport,
+  type InventoryUser,
+  type VaultApi,
+} from './api';
 import { checkHostTrust, signText, verifyText, type AdminSigningKey } from './fleet';
 import { sealHash } from './seal';
 import { hashPassword } from './sha512crypt';
@@ -36,12 +44,18 @@ export interface DocUser {
   max_days: number | null;
   /** Days of warning before that; null for the system default (7). */
   warn_days: number | null;
+  /** An existing user the app took over (FR-14). */
+  adopted: boolean;
+  /** Generation in which the admin asked to make the machine match this user again (FR-16). */
+  reapply: number | null;
 }
 
 /** A group the app creates on the machine (FR-9). */
 export interface DocGroup {
   name: string;
   gid: number | null;
+  /** Generation in which the admin asked to re-create it after it was deleted by hand. */
+  reapply: number | null;
 }
 
 /** A deleted user, kept in the document until the machine has removed them. */
@@ -52,8 +66,12 @@ export interface DocDeleted {
   since: number;
 }
 
+/**
+ * Version 3 adds `adopted` and `reapply`. Documents are published as version 2 until one of
+ * those is used, so machines on agent 0.3 keep working until then.
+ */
 export interface DesiredState {
-  v: 2;
+  v: 2 | 3;
   host_id: string;
   generation: number;
   issued_at: string;
@@ -64,13 +82,18 @@ export interface DesiredState {
 
 /** Agents older than this can't apply version 2 documents. */
 export const MIN_AGENT_VERSION = '0.3.0';
+/** Adoption, drift reports and re-apply (version 3 documents). */
+export const DRIFT_AGENT_VERSION = '0.4.0';
 
-export function agentIsOutdated(version: string): boolean {
+function versionBelow(version: string, min: string): boolean {
   const parts = (v: string) => v.split('.').map((n) => parseInt(n, 10) || 0);
-  const [a, b] = [parts(version), parts(MIN_AGENT_VERSION)];
+  const [a, b] = [parts(version), parts(min)];
   for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== b[i]) return (a[i] ?? 0) < b[i];
   return false;
 }
+
+export const agentIsOutdated = (version: string) => versionBelow(version, MIN_AGENT_VERSION);
+export const agentHasDrift = (version: string) => !versionBelow(version, DRIFT_AGENT_VERSION);
 
 /** Settings for a user that has none of the access settings yet. */
 export const NO_ACCESS = {
@@ -80,6 +103,8 @@ export const NO_ACCESS = {
   expires: null,
   max_days: null,
   warn_days: null,
+  adopted: false,
+  reapply: null,
 } satisfies Partial<DocUser>;
 
 // The same rules as backend/app/fleet_schemas.py and agent/pm_agent/document.py.
@@ -113,10 +138,27 @@ export function emptyState(hostId: string): DesiredState {
   return { v: 2, host_id: hostId, generation: 0, issued_at: '', groups: [], users: [], deleted: [] };
 }
 
-/** Version 1 documents (milestone 2) are read as version 2 with no access settings. */
-function upgrade(doc: DesiredState | (Omit<DesiredState, 'v' | 'groups'> & { v: 1 })): DesiredState {
-  if (doc.v === 2) return doc;
-  return { ...doc, v: 2, groups: [], users: doc.users.map((u) => ({ ...NO_ACCESS, ...u })) };
+/** Older documents are read with the newer settings at their defaults. */
+function upgrade(doc: Omit<DesiredState, 'v' | 'groups'> & { v: 1 | 2 | 3; groups?: DocGroup[] }): DesiredState {
+  return {
+    ...doc,
+    v: doc.v === 3 ? 3 : 2,
+    groups: (doc.groups ?? []).map((g) => ({ ...g, reapply: g.reapply ?? null })),
+    users: doc.users.map((u) => ({ ...NO_ACCESS, ...u })),
+  };
+}
+
+/** The lowest version that can carry the document: version 3 only once its fields are used. */
+function documentVersion(users: DocUser[], groups: DocGroup[]): 2 | 3 {
+  return users.some((u) => u.adopted || u.reapply !== null) || groups.some((g) => g.reapply !== null) ? 3 : 2;
+}
+
+/** The exact text that is signed and published. */
+export function documentText(doc: DesiredState): string {
+  if (doc.v === 3) return JSON.stringify(doc);
+  const users = doc.users.map(({ adopted: _a, reapply: _r, ...u }) => u);
+  const groups = doc.groups.map(({ reapply: _r, ...g }) => g);
+  return JSON.stringify({ ...doc, groups, users });
 }
 
 type StateApi = Pick<VaultApi, 'getHostState' | 'putHostState'>;
@@ -139,7 +181,7 @@ export async function loadDesiredState(api: StateApi, hostId: string, key: Admin
   } catch {
     throw new StateTamperedError();
   }
-  if (![1, 2].includes(doc.v) || doc.host_id !== hostId || doc.generation !== record.generation) {
+  if (![1, 2, 3].includes(doc.v) || doc.host_id !== hostId || doc.generation !== record.generation) {
     throw new StateTamperedError();
   }
   return upgrade(doc);
@@ -183,7 +225,7 @@ export function nextState(current: DesiredState, change: Change, report: HostRep
     ];
   }
   return {
-    v: 2,
+    v: documentVersion(users, groups),
     host_id: current.host_id,
     generation,
     issued_at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
@@ -195,7 +237,7 @@ export function nextState(current: DesiredState, change: Change, report: HostRep
 
 /** Sign and publish. A 409 means someone else published first: reload and try again. */
 export async function publishState(api: StateApi, key: AdminSigningKey, doc: DesiredState): Promise<DesiredState> {
-  const text = JSON.stringify(doc);
+  const text = documentText(doc);
   const signature = await signText(key, stateMessage(text));
   await api.putHostState(doc.host_id, { generation: doc.generation, document: text, signature });
   return doc;
@@ -260,6 +302,8 @@ export type SyncState =
   | { state: 'synced' }
   | { state: 'pending' }
   | { state: 'failed'; error: string }
+  /** Changed on the machine by hand since it was applied (agent 0.4+). */
+  | { state: 'drift'; items: DriftItem[] }
   /** The machine has a user by this name, but doesn't report it as one the app manages. */
   | { state: 'unconfirmed' }
   | { state: 'missing' };
@@ -275,6 +319,8 @@ export function syncState(name: string, desired: DesiredState, detail: HostDetai
       : undefined;
   if (report.applied_generation < desired.generation) return { state: 'pending' };
   if (failure) return { state: 'failed', error: failure.error || 'Failed' };
+  const drift = report.inventory.drift?.users[name];
+  if (drift?.length) return { state: 'drift', items: drift };
   const local = report.inventory.users.find((u) => u.name === name);
   if (!local) return { state: 'missing' };
   if (!local.managed) return { state: 'unconfirmed' };
@@ -291,6 +337,8 @@ export function groupSyncState(name: string, desired: DesiredState, detail: Host
       ? results.groups?.find((r) => r.name === name && r.status === 'failed')
       : undefined;
   if (failure) return { state: 'failed', error: failure.error || 'Failed' };
+  const drift = report.inventory.drift?.groups[name];
+  if (drift?.length) return { state: 'drift', items: drift };
   const local = report.inventory.groups?.find((g) => g.name === name);
   if (!local) return { state: 'missing' };
   if (!local.managed) return { state: 'unconfirmed' };
@@ -302,4 +350,68 @@ export function documentError(desired: DesiredState, detail: HostDetail): string
   const results = detail.report?.results;
   if (!results?.error) return null;
   return results.generation >= desired.generation ? results.error : null;
+}
+
+// --- Milestone 4: resolving drift (FR-16) and adopting users (FR-14) ------------------------
+
+/** Make the machine match this user's settings again (re-creating it if it was deleted). */
+export function reapplyUser(user: DocUser, desired: DesiredState): DocUser {
+  return { ...user, reapply: desired.generation + 1 };
+}
+
+/** Take the machine's values for the settings that drifted, then make the agent record them. */
+export function acceptDrift(user: DocUser, items: DriftItem[], desired: DesiredState): DocUser {
+  const next: DocUser = { ...user, reapply: desired.generation + 1 };
+  for (const { field, actual } of items) {
+    if (field === 'gecos' && typeof actual === 'string') next.gecos = actual.split(',')[0].replace(/:/g, '');
+    else if (field === 'shell' && typeof actual === 'string') next.shell = actual;
+    else if (field === 'locked' && typeof actual === 'boolean') next.locked = actual;
+    else if (field === 'expires') next.expires = typeof actual === 'string' ? actual : null;
+    else if (field === 'max_days') next.max_days = typeof actual === 'number' && actual >= 1 ? actual : null;
+    else if (field === 'warn_days') next.warn_days = typeof actual === 'number' ? actual : null;
+    else if (field === 'sudo' && typeof actual === 'boolean') next.sudo = actual;
+    else if (field === 'groups' && Array.isArray(actual)) next.groups = [...actual].filter((g) => g !== 'sudo').sort();
+    else if (field === 'ssh_keys' && Array.isArray(actual)) next.ssh_keys = actual.filter((k) => typeof k === 'string');
+  }
+  return next;
+}
+
+/** Drift that can only be resolved by no longer managing the user or group. */
+export const onlyStopManaging = (items: DriftItem[]) => items.some((i) => i.field === 'uid' || i.field === 'gid');
+export const isGone = (items: DriftItem[]) => items.some((i) => i.field === 'exists');
+
+/** Why an existing machine user can't be adopted, or null. */
+export function adoptProblem(local: InventoryUser, desired: DesiredState, report: HostReport | null): string | null {
+  if (local.managed || desired.users.some((u) => u.name === local.name)) return 'Already managed here.';
+  if (desired.deleted.some((d) => d.name === local.name)) return 'Being deleted.';
+  if (!USERNAME_RE.test(local.name)) return 'This username can’t be managed (uppercase or special characters).';
+  if (RESERVED_USERNAMES.has(local.name) || report?.inventory.limits?.protected?.includes(local.name)) {
+    return 'Protected on this machine (never_touch in /etc/pm-agent/agent.conf).';
+  }
+  return null;
+}
+
+/** A document user describing an existing machine user as it is now, to adopt it. */
+export function userFromMachine(local: InventoryUser, desired: DesiredState, report: HostReport | null): DocUser {
+  const limits = report?.inventory.limits;
+  const manageable = new Set([...(limits?.groups ?? []), ...desired.groups.map((g) => g.name)]);
+  const locked = local.locked && local.password_set;
+  const expires =
+    local.account_expires && !(locked && local.account_expires === '1970-01-01') ? local.account_expires : null;
+  return {
+    name: local.name,
+    gecos: local.gecos.split(',')[0].replace(/:/g, '').slice(0, 128),
+    shell: local.shell,
+    create_home: true,
+    locked,
+    password: null,
+    sudo: local.groups.includes('sudo'),
+    groups: local.groups.filter((g) => g !== 'sudo' && g !== local.name && manageable.has(g)).sort(),
+    ssh_keys: local.ssh_keys ?? [],
+    expires,
+    max_days: local.password_max_days && local.password_max_days < 99_999 ? local.password_max_days : null,
+    warn_days: local.password_warn_days ?? null,
+    adopted: true,
+    reapply: null,
+  };
 }

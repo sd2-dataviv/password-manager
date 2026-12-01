@@ -6,7 +6,10 @@ so a document from a newer app version is rejected rather than half-applied.
 
 Version 1 (milestone 2) has users with name, gecos, shell, create_home, locked and password.
 Version 2 (milestone 3) adds managed groups and, per user, sudo, groups, SSH keys, account
-expiry and password aging. Both are accepted; version 1 means "none of the version 2 settings".
+expiry and password aging. Version 3 (milestone 4) adds, per user, `adopted` (take over an
+existing user) and, per user and group, `reapply` (the generation in which the admin asked to make
+the machine match the document again, after drift). All are accepted; an older version means
+"none of the newer settings".
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_DOCUMENT_BYTES = 1_000_000  # the server accepts at most 1 MB per request
 MAX_DAYS = 99_999
 GID_MIN, GID_MAX = 1000, 59999
-SUPPORTED_VERSIONS = (1, 2)
+SUPPORTED_VERSIONS = (1, 2, 3)
 
 
 class DocumentError(ValueError):
@@ -63,6 +66,8 @@ class User:
     expires: str | None = None  # YYYY-MM-DD
     max_days: int | None = None
     warn_days: int | None = None
+    adopted: bool = False
+    reapply: int | None = None
 
     @property
     def all_groups(self) -> frozenset[str]:
@@ -73,6 +78,7 @@ class User:
 class Group:
     name: str
     gid: int | None
+    reapply: int | None = None
 
 
 @dataclass(frozen=True)
@@ -187,10 +193,11 @@ def _password(value, where: str) -> Password | None:
 
 _V1_USER = {"name", "gecos", "shell", "create_home", "locked", "password"}
 _V2_USER = _V1_USER | {"sudo", "groups", "ssh_keys", "expires", "max_days", "warn_days"}
+_V3_USER = _V2_USER | {"adopted", "reapply"}
 
 
 def _user(raw, where: str, version: int) -> User:
-    obj = _object(raw, where, _V2_USER if version >= 2 else _V1_USER)
+    obj = _object(raw, where, _V3_USER if version >= 3 else _V2_USER if version >= 2 else _V1_USER)
     base = {
         "name": _match(obj["name"], USERNAME_RE, f"{where}.name"),
         "gecos": _match(obj["gecos"], GECOS_RE, f"{where}.gecos"),
@@ -224,6 +231,14 @@ def _user(raw, where: str, version: int) -> User:
         expires=_date(obj["expires"], f"{where}.expires"),
         max_days=_optional_int(obj["max_days"], f"{where}.max_days", 1, MAX_DAYS),
         warn_days=_optional_int(obj["warn_days"], f"{where}.warn_days", 0, MAX_DAYS),
+        **(
+            {
+                "adopted": _bool(obj["adopted"], f"{where}.adopted"),
+                "reapply": _optional_int(obj["reapply"], f"{where}.reapply", 1, 2**53),
+            }
+            if version >= 3
+            else {}
+        ),
     )
 
 
@@ -264,11 +279,12 @@ def parse(document: str, *, host_id: str) -> Document:
     groups = []
     for i, raw in enumerate(_list(top.get("groups", []), "groups", 200)):
         where = f"groups[{i}]"
-        obj = _object(raw, where, {"name", "gid"})
+        obj = _object(raw, where, {"name", "gid", "reapply"} if version >= 3 else {"name", "gid"})
         groups.append(
             Group(
                 name=_match(obj["name"], USERNAME_RE, f"{where}.name"),
                 gid=_optional_int(obj["gid"], f"{where}.gid", GID_MIN, GID_MAX),
+                reapply=_optional_int(obj.get("reapply"), f"{where}.reapply", 1, 2**53),
             )
         )
 

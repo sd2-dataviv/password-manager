@@ -1426,3 +1426,39 @@ code {
   flex-wrap: wrap;
   gap: 4px;
 }
+
+/* ---------- Drift (milestone 4) ---------- */
+
+.drift-keys {
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.bulk-results {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 14px;
+}
+
+.bulk-results li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.machine-picker {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 4px 2px;
+}
+
+.toolbar .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

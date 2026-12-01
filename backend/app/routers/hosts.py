@@ -50,11 +50,24 @@ _UNSET = object()
 
 
 def _host_out(
-    host: Host, settings: AppSettings, model: type[HostOut] = HostOut, *, user_count=_UNSET, **extra
+    host: Host,
+    settings: AppSettings,
+    model: type[HostOut] = HostOut,
+    *,
+    user_count=_UNSET,
+    report_status=_UNSET,
+    **extra,
 ) -> HostOut:
-    if user_count is _UNSET:
+    if user_count is _UNSET or report_status is _UNSET:
         report = host.report
         user_count = len(report.inventory.get("users", [])) if report else None
+        report_status = report.sync_status if report else None
+    if report_status is None:
+        sync = None  # not reported yet (or reported before milestone 4: shown once it reports again)
+    elif host.desired_generation > host.applied_generation:
+        sync = "pending"
+    else:
+        sync = report_status
     return model(
         id=host.id,
         name=host.name,
@@ -73,6 +86,7 @@ def _host_out(
         last_seen_ip=host.last_seen_ip,
         online=utcnow() - host.last_seen_at < timedelta(seconds=settings.agent_offline_after_seconds),
         user_count=user_count,
+        sync=sync,
         **extra,
     )
 
@@ -180,12 +194,14 @@ def list_hosts(current: Current, db: DbSession, settings: AppSettings) -> list[H
     # One query; the database counts users so whole inventories aren't loaded (NFR-6: 500+ machines).
     user_count = func.jsonb_array_length(HostReport.inventory["users"])
     rows = db.execute(
-        select(Host, user_count)
+        select(Host, user_count, HostReport.sync_status)
         .outerjoin(HostReport, HostReport.host_id == Host.id)
         .where(Host.user_id == current.user.id)
         .order_by(func.lower(Host.name), Host.id)
     )
-    return [_host_out(host, settings, user_count=count) for host, count in rows]
+    return [
+        _host_out(host, settings, user_count=count, report_status=report_status) for host, count, report_status in rows
+    ]
 
 
 @router.get("/hosts/{host_id}", response_model=HostDetail)

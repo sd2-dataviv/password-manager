@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from . import __version__, document, inventory, keys, seal, users
+from . import __version__, document, drift, inventory, keys, seal, users
 from .config import Config
 from .http import ApiClient, ApiError, Unauthorized
 from .storage import Identity, Store
@@ -38,6 +38,7 @@ class Agent:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         applier_factory: Callable[..., Applier] = Applier,
+        drift_check: Callable[..., dict] = drift.compute,
     ):
         self.config = config
         self.store = store
@@ -53,6 +54,7 @@ class Agent:
         self.clock = clock
         self.wall_clock = wall_clock
         self.applier_factory = applier_factory
+        self.drift_check = drift_check
         self.admin_key = keys.load_p256_public_key(identity.admin_public_key)
         self.agent_key = store.load_key()
         self._last_report_digest: str | None = None
@@ -155,7 +157,10 @@ class Agent:
         inv["limits"] = {
             "groups": list(self.config.allowed_groups),
             "shells": [s for s in self.config.allowed_shells if s in installed],
+            "protected": list(self.config.never_touch),
         }
+        # Where the machine no longer matches what was applied (FR-15); the admin decides.
+        inv["drift"] = self.drift_check(managed, managed_groups, allowed_groups=self.config.allowed_groups)
         os_name, os_version = self.os_release()
         report = {
             "agent_version": __version__,

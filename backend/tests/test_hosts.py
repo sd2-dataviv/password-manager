@@ -275,7 +275,7 @@ def test_fr2_agent_reports_real_state(client, enrolled):
 
     detail = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()
     assert detail["user_count"] == 1
-    assert detail["report"]["inventory"]["users"] == [ALICE]
+    assert detail["report"]["inventory"]["users"] == [{**ALICE, "password_warn_days": None, "ssh_keys": None}]
 
     bob = {**ALICE, "name": "bob", "uid": 1001, "locked": True, "account_expires": "2027-01-31"}
     assert agent.report([ALICE, bob]).status_code == 204

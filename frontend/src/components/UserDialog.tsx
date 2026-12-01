@@ -29,7 +29,12 @@ export interface MachineLogin {
 }
 export type SavePassword = (login: MachineLogin) => Promise<() => Promise<void>>;
 
-export type UserDialogMode = { kind: 'create' } | { kind: 'edit'; user: DocUser } | { kind: 'password'; user: DocUser };
+export type UserDialogMode =
+  | { kind: 'create' }
+  | { kind: 'edit'; user: DocUser }
+  | { kind: 'password'; user: DocUser }
+  /** Take over an existing machine user; `user` describes it as it is now (FR-14). */
+  | { kind: 'adopt'; user: DocUser };
 
 interface UserDialogProps {
   mode: UserDialogMode;
@@ -71,7 +76,9 @@ export function UserDialog({
   const [gecos, setGecos] = useState(base?.gecos ?? '');
   const [shell, setShell] = useState(base?.shell ?? '/bin/bash');
   const [createHome, setCreateHome] = useState(base?.create_home ?? true);
-  const [passwordMode, setPasswordMode] = useState<'generate' | 'type'>('generate');
+  const [passwordMode, setPasswordMode] = useState<'keep' | 'generate' | 'type'>(
+    mode.kind === 'adopt' ? 'keep' : 'generate',
+  );
   const [generated, setGenerated] = useState(generate);
   const [typed, setTyped] = useState('');
   const [forceChange, setForceChange] = useState(true);
@@ -87,7 +94,9 @@ export function UserDialog({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const needsPassword = mode.kind !== 'edit';
+  const asksPassword = mode.kind !== 'edit';
+  // Adopting can keep the password the user already has.
+  const needsPassword = asksPassword && passwordMode !== 'keep';
   const showAccess = mode.kind !== 'password';
   const password = passwordMode === 'generate' ? generated : typed;
   // A generated password exists nowhere else, so it's always saved.
@@ -143,8 +152,16 @@ export function UserDialog({
       expires: expires || null,
       max_days: max ? Number(max) : null,
       warn_days: max && warn ? Number(warn) : null,
+      adopted: base?.adopted ?? false,
+      reapply: base?.reapply ?? null,
     };
   }
+
+  // Keys on the machine that were added there by hand (agent 0.4+ reports them).
+  const local = report?.inventory.users.find((u) => u.name === name);
+  const managedBlobs = new Set(keyCheck.keys.map((k) => k.line.split(' ')[1]));
+  const handKeys =
+    mode.kind === 'edit' ? (local?.ssh_keys ?? []).filter((k) => !managedBlobs.has(k.split(' ')[1])) : [];
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -196,11 +213,24 @@ export function UserDialog({
   }
 
   const title =
-    mode.kind === 'create' ? 'New user' : mode.kind === 'edit' ? `Edit ${mode.user.name}` : `New password for ${name}`;
+    mode.kind === 'create'
+      ? 'New user'
+      : mode.kind === 'edit'
+        ? `Edit ${mode.user.name}`
+        : mode.kind === 'adopt'
+          ? `Adopt ${mode.user.name}`
+          : `New password for ${name}`;
 
   return (
     <Modal title={title} onClose={onClose} wide={showAccess}>
       <form className="form" onSubmit={submit}>
+        {mode.kind === 'adopt' && (
+          <p className="notice">
+            From now on the password manager manages {name} on {host.name}. Their current settings, groups and SSH keys
+            are filled in below; whatever you change here is applied. Their keys move into the app’s section of
+            authorized_keys, so you can remove them later.
+          </p>
+        )}
         {mode.kind === 'create' && (
           <div className="field">
             <label htmlFor="user-name">Username</label>
@@ -344,6 +374,18 @@ export function UserDialog({
                   command=. Keys added on the machine by hand are kept.
                 </p>
               )}
+              {handKeys.length > 0 && (
+                <p className="meta">
+                  {handKeys.length} more key{handKeys.length === 1 ? ' was' : 's were'} added on the machine by hand.{' '}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => setKeysText((t) => [t.trim(), ...handKeys].filter(Boolean).join('\n'))}
+                  >
+                    Manage {handKeys.length === 1 ? 'it' : 'them'} here
+                  </button>
+                </p>
+              )}
             </div>
 
             <div className="field-grid">
@@ -392,9 +434,20 @@ export function UserDialog({
           </fieldset>
         )}
 
-        {needsPassword && (
+        {asksPassword && (
           <div className="field">
             <div className="segmented" role="tablist" aria-label="Password">
+              {mode.kind === 'adopt' && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={passwordMode === 'keep'}
+                  className={passwordMode === 'keep' ? 'active' : ''}
+                  onClick={() => setPasswordMode('keep')}
+                >
+                  Keep current password
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
@@ -414,7 +467,9 @@ export function UserDialog({
                 Type my own
               </button>
             </div>
-            {passwordMode === 'generate' ? (
+            {passwordMode === 'keep' ? (
+              <p className="meta">The password stays as it is on the machine. You can set a new one later.</p>
+            ) : passwordMode === 'generate' ? (
               <div className="input-group">
                 <input aria-label="Generated password" className="mono" value={generated} readOnly spellCheck={false} />
                 <button
@@ -454,7 +509,7 @@ export function UserDialog({
                 <StrengthMeter password={typed} />
               </>
             )}
-            <p className="meta spaced-above">
+            <p className="meta spaced-above" hidden={passwordMode === 'keep'}>
               {passwordMode === 'generate'
                 ? `Saved in your vault as “${vaultTitle(name.trim() || 'username', host)}”.`
                 : 'Only a hash of it is sent, encrypted so that only this machine can read it.'}
@@ -487,7 +542,15 @@ export function UserDialog({
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy}>
-            {busy ? 'Saving…' : mode.kind === 'create' ? 'Create user' : mode.kind === 'edit' ? 'Save' : 'Set password'}
+            {busy
+              ? 'Saving…'
+              : mode.kind === 'create'
+                ? 'Create user'
+                : mode.kind === 'adopt'
+                  ? 'Adopt user'
+                  : mode.kind === 'edit'
+                    ? 'Save'
+                    : 'Set password'}
           </button>
         </footer>
       </form>

@@ -1,3 +1,3 @@
 """pm-agent: applies the password manager's user-management changes to a local Ubuntu machine."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

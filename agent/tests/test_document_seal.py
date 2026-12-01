@@ -110,7 +110,7 @@ def test_duplicate_keys_and_names_are_rejected():
 
 def test_newer_document_version_is_rejected():
     data = json.loads(make_doc(HOST, 1))
-    data["v"] = 3
+    data["v"] = 4
     with pytest.raises(document.DocumentError, match="version"):
         document.parse(json.dumps(data), host_id=HOST)
 

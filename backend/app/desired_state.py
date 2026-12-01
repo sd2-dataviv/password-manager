@@ -85,6 +85,8 @@ def _user_changes(old: DocUser, new: DocUser) -> list[str]:
         changes.append(f"password expires after: {_days(old.max_days)} → {_days(new.max_days)}")
     if old.warn_days != new.warn_days:
         changes.append(f"password expiry warning: {_days(old.warn_days)} → {_days(new.warn_days)}")
+    if new.reapply is not None and old.reapply != new.reapply:
+        changes.append("settings re-applied to the machine")
     return changes
 
 
@@ -99,7 +101,7 @@ def describe_changes(old: DesiredState | None, new: DesiredState) -> list[tuple[
         if name not in before:
             events.append(
                 (
-                    "user.created",
+                    "user.adopted" if user.adopted else "user.created",
                     name,
                     {
                         "generation": new.generation,
@@ -139,4 +141,8 @@ def describe_changes(old: DesiredState | None, new: DesiredState) -> list[tuple[
         events.append(("group.created", name, {"generation": new.generation, "gid": new_groups[name].gid}))
     for name in sorted(old_groups - new_groups.keys()):
         events.append(("group.deleted", name, {"generation": new.generation}))
+    old_reapply = {g.name: g.reapply for g in old.groups} if old else {}
+    for name in sorted(new_groups.keys() & old_groups):
+        if new_groups[name].reapply is not None and new_groups[name].reapply != old_reapply.get(name):
+            events.append(("group.reapplied", name, {"generation": new.generation}))
     return sorted(events, key=lambda e: (e[0].startswith("group."), e[1]))

@@ -153,7 +153,8 @@ def machine():
         return run("docker", "exec", name, "sh", "-c", script, check=check)
 
     try:
-        sh("cd /src && ./install.sh")
+        # Installed from the .deb package, as on real machines (dependencies are in the image).
+        sh("sh /src/packaging/build-deb.sh /tmp/deb && dpkg -i /tmp/deb/pm-agent_*_all.deb")
         sh("printf '[agent]\\npoll_seconds = 10\\nallow_insecure_http = true\\n' > /etc/pm-agent/agent.conf")
         yield sh
     finally:

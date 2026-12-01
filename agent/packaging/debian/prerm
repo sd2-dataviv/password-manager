@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now pm-agent.service >/dev/null 2>&1 || true
+fi
+# Byte code written when pm-agent was run by hand; not part of the package.
+rm -rf /usr/lib/pm-agent/pm_agent/__pycache__
+exit 0

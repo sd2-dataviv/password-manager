@@ -90,6 +90,41 @@ def check_key(line: str) -> str:
     return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
 
 
+def parse_authorized_keys(text: str) -> tuple[list[str] | None, list[str]]:
+    """(lines inside the managed block, lines outside it). The block is None if its markers are
+    damaged. Blank lines and comments outside the block are left out."""
+    block: list[str] = []
+    outside: list[str] = []
+    inside = damaged = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if raw == BEGIN:
+            damaged |= inside
+            inside = True
+        elif raw == END:
+            damaged |= not inside
+            inside = False
+        elif inside:
+            block.append(line)
+        elif line and not line.startswith("#"):
+            outside.append(line)
+    return (None if damaged or inside else block), outside
+
+
+def valid_keys(lines: list[str], limit: int = MAX_KEYS) -> list[str]:
+    """The lines that are keys the app accepts (no options), each key once."""
+    keys, seen = [], set()
+    for line in lines:
+        try:
+            fp = check_key(line)
+        except SshKeyError:
+            continue
+        if fp not in seen and len(keys) < limit:
+            seen.add(fp)
+            keys.append(line)
+    return keys
+
+
 def check_keys(keys: tuple[str, ...]) -> None:
     if len(keys) > MAX_KEYS:
         raise SshKeyError(f"at most {MAX_KEYS} keys per user")
@@ -105,10 +140,13 @@ def check_keys(keys: tuple[str, ...]) -> None:
 
 
 # Runs as the target user: `python3 -I -c WRITER <home>`, managed keys on stdin (one per line).
+# A line outside the block that holds the same key as a managed one is dropped, so removing a
+# key in the app really revokes it (and adopting a user moves their keys into the block).
 WRITER = r"""
 import os, stat, sys
 BEGIN, END = sys.argv[2], sys.argv[3]
 keys = [k for k in sys.stdin.read().split("\n") if k]
+blobs = {k.split(" ")[1] for k in keys}
 def fail(message):
     sys.stderr.write(message + "\n")
     sys.exit(1)
@@ -116,6 +154,8 @@ try:
     os.chdir(sys.argv[1])
 except OSError as exc:
     fail("cannot open the home directory: %s" % exc.strerror)
+if not keys and not os.path.lexists(".ssh"):
+    sys.exit(0)  # nothing to remove, and no reason to create ~/.ssh
 try:
     os.mkdir(".ssh", 0o700)
 except FileExistsError:
@@ -154,13 +194,15 @@ for line in lines:
         if not inside:
             fail("~/.ssh/authorized_keys has damaged pm-agent markers; fix them by hand")
         inside = False
-    elif not inside:
+    elif not inside and not blobs.intersection(line.split()):
         kept.append(line)
 if inside:
     fail("~/.ssh/authorized_keys has damaged pm-agent markers; fix them by hand")
 if keys:
     kept += [BEGIN] + keys + [END]
 text = "\n".join(kept) + ("\n" if kept else "")
+if text == old:
+    sys.exit(0)
 tmp = "authorized_keys.pm-agent-%d" % os.getpid()
 f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
 try:

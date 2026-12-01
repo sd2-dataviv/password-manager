@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ApiError,
   type AuditEvent,
+  type DriftItem,
   type HostDetail,
   type HostInfo,
   type InventoryGroup,
@@ -11,14 +12,20 @@ import {
 import type { AdminSigningKey, HostTrust } from '../lib/fleet';
 import { formatDate, formatDateTime, formatRelative } from '../lib/format';
 import {
+  acceptDrift,
+  adoptProblem,
+  agentHasDrift,
   agentIsOutdated,
+  DRIFT_AGENT_VERSION,
   documentError,
   groupSyncState,
   loadDesiredState,
   MIN_AGENT_VERSION,
   nextState,
   publishState,
+  reapplyUser,
   syncState,
+  userFromMachine,
   type Change,
   type DesiredState,
   type DocGroup,
@@ -27,6 +34,7 @@ import {
 } from '../lib/hostState';
 import { describeEvent } from './Activity';
 import { ConfirmFingerprint } from './ConfirmFingerprint';
+import { DriftDialog } from './DriftDialog';
 import { DeleteGroupDialog, GroupDialog } from './GroupDialog';
 import { Icon } from './Icon';
 import { useToast } from './Toast';
@@ -49,7 +57,8 @@ type Dialog =
   | UserDialogMode
   | { kind: 'delete'; user: DocUser }
   | { kind: 'createGroup' }
-  | { kind: 'deleteGroup'; group: DocGroup };
+  | { kind: 'deleteGroup'; group: DocGroup }
+  | { kind: 'drift'; target: 'user' | 'group'; name: string; items: DriftItem[] };
 
 export function MachinePage({
   api,
@@ -158,6 +167,8 @@ export function MachinePage({
   const refused = desired && detail ? documentError(desired, detail) : null;
   // Before 0.2 agents only report; 0.2 can't read the version 2 documents published since 0.3.
   const oldAgent = agentIsOutdated(host.agent_version);
+  // Agents before 0.4 can't adopt users or report drift (they still apply everything else).
+  const driftAgent = agentHasDrift(host.agent_version);
   const localGroups = new Map((detail?.report?.inventory.groups ?? []).map((g) => [g.name, g]));
   const wantedGroups = new Set((desired?.groups ?? []).map((g) => g.name));
   const deletingGroups = [...localGroups.values()].filter((g) => g.managed && !wantedGroups.has(g.name));
@@ -226,6 +237,12 @@ export function MachinePage({
             is still running: check with pgrep -af pm-agent.
           </p>
         )}
+        {!oldAgent && !driftAgent && detail?.report && (
+          <p className="meta spaced-below">
+            Agent {host.agent_version} can’t report changes made on the machine by hand or adopt existing users. Upgrade
+            it to {DRIFT_AGENT_VERSION} for that.
+          </p>
+        )}
         {pending && !refused && !oldAgent && (
           <p className="notice">
             <span className="spinner" aria-hidden="true" />
@@ -273,6 +290,7 @@ export function MachinePage({
                     onPassword={() => setDialog({ kind: 'password', user: u })}
                     onLock={() => setLocked(u, !u.locked)}
                     onDelete={() => setDialog({ kind: 'delete', user: u })}
+                    onReview={(items) => setDialog({ kind: 'drift', target: 'user', name: u.name, items })}
                   />
                 ))}
                 {deleting.map((d) => (
@@ -333,6 +351,7 @@ export function MachinePage({
                       sync={groupSyncState(g.name, desired, detail)}
                       disabled={!canManage}
                       onDelete={() => setDialog({ kind: 'deleteGroup', group: g })}
+                      onReview={(items) => setDialog({ kind: 'drift', target: 'group', name: g.name, items })}
                     />
                   ))}
                   {deletingGroups.map((g) => (
@@ -368,7 +387,22 @@ export function MachinePage({
             Created outside the password manager, so they are shown but not changed. Reported{' '}
             {formatRelative(detail.report.received_at)}.
           </p>
-          <UsersTable users={others} />
+          <UsersTable
+            users={others}
+            adopt={
+              desired
+                ? {
+                    disabledReason: !canManage
+                      ? 'Confirm the machine first'
+                      : !driftAgent
+                        ? `Needs agent ${DRIFT_AGENT_VERSION} or later`
+                        : null,
+                    problem: (u) => adoptProblem(u, desired, detail.report),
+                    onAdopt: (u) => setDialog({ kind: 'adopt', user: userFromMachine(u, desired, detail.report) }),
+                  }
+                : undefined
+            }
+          />
         </section>
       )}
 
@@ -447,7 +481,10 @@ export function MachinePage({
       {dialog &&
         desired &&
         detail &&
-        (dialog.kind === 'create' || dialog.kind === 'edit' || dialog.kind === 'password') && (
+        (dialog.kind === 'create' ||
+          dialog.kind === 'edit' ||
+          dialog.kind === 'password' ||
+          dialog.kind === 'adopt') && (
           <UserDialog
             mode={dialog}
             host={host}
@@ -460,9 +497,11 @@ export function MachinePage({
               notify(
                 dialog.kind === 'create'
                   ? `${user.name} will be created on ${host.name}.`
-                  : dialog.kind === 'password'
-                    ? `New password for ${user.name} saved and sent to ${host.name}.`
-                    : `Changes to ${user.name} sent to ${host.name}.`,
+                  : dialog.kind === 'adopt'
+                    ? `${user.name} will be managed from here from now on.`
+                    : dialog.kind === 'password'
+                      ? `New password for ${user.name} saved and sent to ${host.name}.`
+                      : `Changes to ${user.name} sent to ${host.name}.`,
               );
             }}
             onClose={() => setDialog(null)}
@@ -475,6 +514,38 @@ export function MachinePage({
           onSubmit={async (removeHome, killSessions) => {
             await publish({ kind: 'delete', name: dialog.user.name, removeHome, killSessions });
             notify(`${dialog.user.name} will be deleted from ${host.name}.`);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'drift' && desired && (
+        <DriftDialog
+          kind={dialog.target}
+          name={dialog.name}
+          host={host}
+          items={dialog.items}
+          onReapply={async () => {
+            if (dialog.target === 'user') {
+              const user = desired.users.find((u) => u.name === dialog.name);
+              if (user) await publish({ kind: 'put', user: reapplyUser(user, desired) });
+            } else {
+              const group = desired.groups.find((g) => g.name === dialog.name);
+              if (group) await publish({ kind: 'putGroup', group: { ...group, reapply: desired.generation + 1 } });
+            }
+            notify(`${dialog.name} will be changed back on ${host.name}.`);
+          }}
+          onAccept={async () => {
+            const user = desired.users.find((u) => u.name === dialog.name);
+            if (user) await publish({ kind: 'put', user: acceptDrift(user, dialog.items, desired) });
+            notify(`The app now has ${host.name}’s settings for ${dialog.name}.`);
+          }}
+          onStopManaging={async () => {
+            await publish(
+              dialog.target === 'user'
+                ? { kind: 'delete', name: dialog.name, removeHome: false, killSessions: false }
+                : { kind: 'deleteGroup', name: dialog.name },
+            );
+            notify(`${dialog.name} is no longer managed on ${host.name}.`);
           }}
           onClose={() => setDialog(null)}
         />
@@ -513,9 +584,10 @@ interface GroupRowProps {
   sync: SyncState;
   disabled: boolean;
   onDelete: () => void;
+  onReview: (items: DriftItem[]) => void;
 }
 
-function GroupRow({ group, local, sync, disabled, onDelete }: GroupRowProps) {
+function GroupRow({ group, local, sync, disabled, onDelete, onReview }: GroupRowProps) {
   return (
     <tr>
       <td>
@@ -529,6 +601,16 @@ function GroupRow({ group, local, sync, disabled, onDelete }: GroupRowProps) {
       <td>{local?.members.length ? local.members.join(', ') : '—'}</td>
       <td>
         <div className="row-actions">
+          {sync.state === 'drift' && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => onReview(sync.items)}
+              disabled={disabled}
+            >
+              Review
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn danger"
@@ -564,6 +646,12 @@ function SyncBadge({ sync }: { sync: SyncState }) {
           Not confirmed
         </span>
       );
+    case 'drift':
+      return (
+        <span className="badge badge-warn" title="Changed on the machine by hand: review to decide what to keep">
+          Changed on machine
+        </span>
+      );
     case 'missing':
       return (
         <span className="badge badge-warn" title="The machine doesn't report this user">
@@ -585,9 +673,21 @@ interface ManagedRowProps {
   onPassword: () => void;
   onLock: () => void;
   onDelete: () => void;
+  onReview: (items: DriftItem[]) => void;
 }
 
-function ManagedRow({ user, local, sync, busy, disabled, onEdit, onPassword, onLock, onDelete }: ManagedRowProps) {
+function ManagedRow({
+  user,
+  local,
+  sync,
+  busy,
+  disabled,
+  onEdit,
+  onPassword,
+  onLock,
+  onDelete,
+  onReview,
+}: ManagedRowProps) {
   // What the machine should have; memberships added there by hand are shown too, as they're kept.
   const extra = local?.groups.filter((g) => g !== user.name && g !== 'sudo' && !user.groups.includes(g)) ?? [];
   const groups = [...user.groups, ...extra];
@@ -599,6 +699,7 @@ function ManagedRow({ user, local, sync, busy, disabled, onEdit, onPassword, onL
         <div className="user-cell">
           <span className="mono">{user.name}</span>
           {user.gecos && <span className="meta">{user.gecos}</span>}
+          {user.adopted && <span className="meta">Adopted</span>}
           {user.expires && (
             <span className={`meta${user.expires <= today ? ' text-danger' : ''}`}>
               {user.expires <= today ? 'Expired' : 'Expires'} {formatDate(user.expires)}
@@ -636,6 +737,16 @@ function ManagedRow({ user, local, sync, busy, disabled, onEdit, onPassword, onL
       </td>
       <td>
         <div className="row-actions">
+          {sync.state === 'drift' && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onReview(sync.items)}
+              disabled={disabled}
+            >
+              Review
+            </button>
+          )}
           <button type="button" className="btn btn-ghost btn-sm" onClick={onEdit} disabled={disabled}>
             Edit
           </button>
@@ -668,7 +779,14 @@ function userStatus(user: InventoryUser, today: string): { label: string; tone: 
   return { label: 'Active', tone: 'badge-ok' };
 }
 
-function UsersTable({ users }: { users: InventoryUser[] }) {
+interface AdoptAction {
+  /** Why no user can be adopted right now, or null. */
+  disabledReason: string | null;
+  problem: (user: InventoryUser) => string | null;
+  onAdopt: (user: InventoryUser) => void;
+}
+
+function UsersTable({ users, adopt }: { users: InventoryUser[]; adopt?: AdoptAction }) {
   if (users.length === 0) return <p className="meta">None (only UIDs 1000–59999 are shown).</p>;
   const today = new Date().toISOString().slice(0, 10);
   return (
@@ -681,6 +799,11 @@ function UsersTable({ users }: { users: InventoryUser[] }) {
             <th>Groups</th>
             <th>SSH keys</th>
             <th>Expires</th>
+            {adopt && (
+              <th>
+                <span className="sr-only">Actions</span>
+              </th>
+            )}
           </tr>
         </thead>
         <tbody>
@@ -705,6 +828,21 @@ function UsersTable({ users }: { users: InventoryUser[] }) {
                 </td>
                 <td>{u.ssh_key_count === null ? <span title="Not readable safely">?</span> : u.ssh_key_count}</td>
                 <td>{u.account_expires ? formatDate(u.account_expires) : 'Never'}</td>
+                {adopt && (
+                  <td>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => adopt.onAdopt(u)}
+                        disabled={Boolean(adopt.disabledReason || adopt.problem(u))}
+                        title={adopt.disabledReason ?? adopt.problem(u) ?? 'Manage this user from the app'}
+                      >
+                        Adopt
+                      </button>
+                    </div>
+                  </td>
+                )}
               </tr>
             );
           })}

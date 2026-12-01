@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    install -d -m 0700 /var/lib/pm-agent
+    # install.sh (installing from a source checkout) puts the unit in /etc, where it would
+    # hide this package's unit: move it out of the way.
+    old=/etc/systemd/system/pm-agent.service
+    if [ -f "$old" ] && grep -q '^ExecStart=/usr/sbin/pm-agent run$' "$old"; then
+        mv "$old" "$old.install-sh-old"
+        echo "pm-agent: moved the unit installed by install.sh to $old.install-sh-old" >&2
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # An upgrade of an enrolled, running agent: carry on with the new version.
+        systemctl try-restart pm-agent.service || true
+    fi
+    if [ -z "${2:-}" ] && [ ! -e /var/lib/pm-agent/identity.json ]; then
+        echo "pm-agent installed. Next: run the enrollment command shown in the password manager (Machines > Add machine)."
+    fi
+fi
+exit 0

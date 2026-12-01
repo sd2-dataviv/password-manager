@@ -2,7 +2,8 @@
 
 Safety rules (NFR-2), checked before anything is run:
   * only users and groups this agent created are changed or deleted ("managed"); an existing
-    user or group with the same name is never taken over (adopting users comes in milestone 4)
+    user is taken over only when the signed document says so (`adopted`, FR-14), and an
+    existing group never
   * never root, system accounts (UID < 1000 or > 59999), reserved names or the never_touch list
   * a managed user or group whose UID/GID changed (deleted and re-created by hand) is left alone
   * shells must be allowed by the local config and listed in /etc/shells
@@ -12,7 +13,9 @@ Safety rules (NFR-2), checked before anything is run:
     the write anywhere the user couldn't write anyway
 
 Only what the admin changed since the last applied document is applied, so a later edit to one
-setting never silently overwrites a hand-made change to another (drift handling: milestone 4).
+setting never silently overwrites a hand-made change to another. Hand-made changes are reported as
+drift (drift.py); when the admin resolves it, the document asks for a `reapply` and the user (or
+group) is then made to match the document in full, including re-creating it if it was deleted.
 Each step's success is recorded straight away, so a failure part-way is retried from that point.
 """
 
@@ -38,6 +41,7 @@ RESERVED = frozenset(
     "systemd-network systemd-resolve systemd-timesync messagebus syslog sshd _apt polkitd".split()
 )
 DEFAULT_WARN_DAYS = 7  # PASS_WARN_AGE in Ubuntu's /etc/login.defs
+UNKNOWN = "?"  # a recorded setting to apply again whatever its value (re-apply, adoption)
 
 
 class ApplyError(Exception):
@@ -51,6 +55,8 @@ class LocalUser:
     pw_hash: str
     gid: int = -1
     home: str = ""
+    gecos: str = ""
+    shell: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,7 +80,10 @@ def read_local_users(root: str = "/") -> dict[str, LocalUser]:
             parts = line.rstrip("\n").split(":")
             if len(parts) >= 7 and parts[2].isdigit() and parts[3].isdigit():
                 users.setdefault(
-                    parts[0], LocalUser(parts[0], int(parts[2]), shadow.get(parts[0], ""), int(parts[3]), parts[5])
+                    parts[0],
+                    LocalUser(
+                        parts[0], int(parts[2]), shadow.get(parts[0], ""), int(parts[3]), parts[5], parts[4], parts[6]
+                    ),
                 )
     return users
 
@@ -120,7 +129,7 @@ def processes_of(uid: int) -> list[int]:
     return pids
 
 
-def _has_password(pw_hash: str) -> bool:
+def has_password(pw_hash: str) -> bool:
     return pw_hash.lstrip("!") not in ("", "*")
 
 
@@ -232,12 +241,20 @@ class Applier:
 
         local = self._local(user.name)
         record = self.managed.get(user.name)
+        reapply = record is not None and user.reapply is not None and record.get("reapplied") != user.reapply
         changed = False
-        if record is None:
-            if local is not None:
+        if record is None and local is not None:
+            if not user.adopted:
                 raise ApplyError(
-                    f"a user named {user.name} already exists on this machine and isn't managed by the app"
+                    f"a user named {user.name} already exists on this machine and isn't managed by the app "
+                    "(adopt it in the app to manage it)"
                 )
+            record = self._adopt(user.name, local)
+            changed = True
+        elif record is None or (local is None and reapply):
+            if user.adopted and record is None:
+                raise ApplyError(f"{user.name} does not exist on this machine, so it can't be adopted")
+            self.managed.pop(user.name, None)
             record = self._create(user)
             changed = True
             local = self._local(user.name)
@@ -245,6 +262,9 @@ class Applier:
             raise ApplyError(f"{user.name} was removed on the machine by someone else; it was not re-created")
         else:
             self._check_ownership(user.name, local, record)
+            if reapply:
+                self._forget_applied(user.name, record)
+                changed = True
         assert local is not None
         # Records from before expiry was managed separately: a locked account was expired ("0").
         applied_expiry = record.get("expiredate") or ("-1" if record.get("locked") is False else "0")
@@ -295,7 +315,34 @@ class Applier:
 
         changed |= self._apply_groups(user, record)
         changed |= self._apply_keys(user, record, local)
+        if user.reapply is not None:
+            record["reapplied"] = user.reapply
         return changed
+
+    def _forget_applied(self, name: str, record: dict) -> None:
+        """Make every setting look unapplied, so the whole user is made to match the document.
+        Group memberships start from the machine's, so ones the document doesn't list are removed."""
+        record.update(
+            gecos=None,
+            shell=None,
+            locked=None,
+            expiredate=UNKNOWN,
+            max_days=UNKNOWN,
+            warn_days=UNKNOWN,
+            ssh_keys=None,
+            groups=sorted(g.name for g in read_local_groups(self.root).values() if name in g.members),
+        )
+        record["groups"] = sorted(set(record["groups"]) & self._allowed_groups)
+
+    def _adopt(self, name: str, local: LocalUser) -> dict:
+        """Take over an existing user (FR-14). Its password is kept unless the document sets one."""
+        if not HUMAN_UID_MIN <= local.uid <= HUMAN_UID_MAX:
+            raise ApplyError(f"{name} has UID {local.uid}, outside the range the agent may change")
+        record = {"uid": local.uid, "password_id": None, "adopted": True}
+        self._forget_applied(name, record)
+        self.managed[name] = record
+        log.info("Adopted user %s (UID %d)", name, local.uid)
+        return record
 
     def _create(self, user: User) -> dict:
         args = ["useradd", "--comment", user.gecos, "--shell", user.shell, "--user-group"]
@@ -322,7 +369,7 @@ class Applier:
     def _set_password_lock(self, name: str, locked: bool, pw_hash: str) -> None:
         if locked:
             self.runner.run(["usermod", "--lock", "--", name])
-        elif pw_hash.startswith("!") and _has_password(pw_hash):
+        elif pw_hash.startswith("!") and has_password(pw_hash):
             # usermod refuses to unlock an account that has no password; nothing to unlock then.
             self.runner.run(["usermod", "--unlock", "--", name])
 
@@ -349,6 +396,9 @@ class Applier:
         if list(user.ssh_keys) == record.get("ssh_keys", []):
             return False
         if not local.home.startswith("/") or not os.path.isdir(os.path.join(self.root, local.home.lstrip("/"))):
+            if not user.ssh_keys:
+                record["ssh_keys"] = []  # no home, so no keys to remove either
+                return False
             raise ApplyError(f"{user.name} has no home directory, so SSH keys can't be added")
         self.runner.run(
             [
@@ -377,6 +427,9 @@ class Applier:
             raise ApplyError(f"{group.name} is a system group and can't be created by the app")
         local = read_local_groups(self.root).get(group.name)
         record = self.managed_groups.get(group.name)
+        if record is not None and local is None and group.reapply not in (None, record.get("reapplied")):
+            del self.managed_groups[group.name]  # deleted by hand; the admin asked to re-create it
+            record = None
         if record is None:
             if local is not None:
                 raise ApplyError(
@@ -391,6 +444,8 @@ class Applier:
                 self.runner.run(["groupdel", "--", group.name])
                 raise ApplyError(f"groupadd picked GID {local.gid}, outside {HUMAN_UID_MIN}-{HUMAN_UID_MAX}; undone")
             self.managed_groups[group.name] = {"gid": local.gid}
+            if group.reapply is not None:
+                self.managed_groups[group.name]["reapplied"] = group.reapply
             log.info("Created group %s (GID %d)", group.name, local.gid)
             return True
         if local is None:
@@ -399,16 +454,17 @@ class Applier:
             raise ApplyError(f"group {group.name} was re-created on the machine (GID {local.gid}); leaving it alone")
         if group.gid is not None and group.gid != local.gid:
             raise ApplyError(f"group {group.name} has GID {local.gid}; a group's GID can't be changed")
+        if group.reapply is not None:
+            record["reapplied"] = group.reapply
         return False
 
     def _delete_group(self, name: str) -> bool:
         record = self.managed_groups[name]
         local = read_local_groups(self.root).get(name)
-        if local is None:
+        if local is None or local.gid != record["gid"]:
+            # Gone, or re-created by hand: the app stops managing it and leaves the new one alone.
             del self.managed_groups[name]
             return True
-        if local.gid != record["gid"]:
-            raise ApplyError(f"group {name} was re-created on the machine (GID {local.gid}); leaving it alone")
         try:
             self.runner.run(["groupdel", "--", name])
         except CommandError as exc:
@@ -424,8 +480,9 @@ class Applier:
     def _delete(self, name: str, remove_home: bool, kill_sessions: bool) -> bool:
         record = self.managed[name]
         local = self._local(name)
-        if local is None:
-            del self.managed[name]  # already gone
+        if local is None or local.uid != record["uid"]:
+            # Already gone, or re-created by hand: the app stops managing it and leaves the new one alone.
+            del self.managed[name]
             return True
         self._check_name(name)
         self._check_ownership(name, local, record)

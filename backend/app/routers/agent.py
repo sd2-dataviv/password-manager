@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from .. import audit
 from ..deps import AppSettings, DbSession, password_mode_only
+from ..desired_state import key_fingerprint
 from ..fleet_crypto import InvalidKey, fingerprint, load_p256_public_key
 from ..fleet_schemas import AgentEnrollRequest, AgentEnrollResponse, AgentReport
 from ..models import AdminSigningKey, EnrollmentToken, Host, HostReport, HostState, utcnow
@@ -184,6 +185,50 @@ def _audit_results(db: DbSession, host: Host, results: dict, request: Request) -
     )
 
 
+def sync_status(inventory: dict, results: dict | None, applied_generation: int) -> str:
+    """The machine's overall status at the generation it has applied."""
+    current = results is not None and results.get("generation") == applied_generation
+    if current and results.get("error"):
+        return "refused"
+    if current and any(r["status"] == "failed" for r in [*results["users"], *(results.get("groups") or [])]):
+        return "failed"
+    drift = inventory.get("drift") or {}
+    if drift.get("users") or drift.get("groups"):
+        return "drift"
+    return "synced"
+
+
+def _drift_summary(item: dict) -> dict:
+    """An audit-friendly drift item: keys by fingerprint, never whole key lists."""
+    if item["field"] != "ssh_keys":
+        return item
+
+    def fingerprints(keys):
+        return None if keys is None else sorted(key_fingerprint(k) for k in keys if isinstance(k, str))
+
+    return {"field": "ssh_keys", "expected": fingerprints(item["expected"]), "actual": fingerprints(item["actual"])}
+
+
+def _audit_drift(db: DbSession, host: Host, old: dict, new: dict, request: Request) -> None:
+    """One entry each time a user's or group's drift appears or changes (FR-15, FR-18)."""
+    for kind in ("users", "groups"):
+        before = (old.get("drift") or {}).get(kind) or {}
+        for name, items in sorted(((new.get("drift") or {}).get(kind) or {}).items()):
+            if before.get(name) == items:
+                continue
+            audit.record(
+                db,
+                user_id=host.user_id,
+                actor="agent",
+                action="drift.detected",
+                host=host,
+                target=name,
+                outcome="drift",
+                details={"kind": kind[:-1], "items": [_drift_summary(i) for i in items]},
+                request=request,
+            )
+
+
 @router.post("/report", status_code=status.HTTP_204_NO_CONTENT)
 def report(body: AgentReport, host: CurrentHost, db: DbSession, request: Request) -> Response:
     """The machine's real state (FR-15) and how applying the latest document went. Overwrites the
@@ -203,16 +248,21 @@ def report(body: AgentReport, host: CurrentHost, db: DbSession, request: Request
                 applied_generation=body.applied_generation,
                 inventory=inventory,
                 results=results,
+                sync_status=sync_status(inventory, results, body.applied_generation),
             )
         )
         changed = results is not None
+        _audit_drift(db, host, {}, inventory, request)
     else:
         changed = results is not None and results != existing.results
+        _audit_drift(db, host, existing.inventory or {}, inventory, request)
         existing.received_at = utcnow()
         existing.applied_generation = body.applied_generation
         existing.inventory = inventory
         if results is not None:
             existing.results = results
+        stored = existing.results
+        existing.sync_status = sync_status(inventory, stored, body.applied_generation)
     if changed:
         _audit_results(db, host, results, request)
     db.commit()

@@ -28,6 +28,7 @@ SSH_OPTS = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o Conne
 
 
 V2_DEFAULTS = {"sudo": False, "groups": [], "ssh_keys": [], "expires": None, "max_days": None, "warn_days": None}
+V3_DEFAULTS = {"adopted": False, "reapply": None}
 
 
 class Publisher:
@@ -54,7 +55,12 @@ class Publisher:
 
     def put(self, name: str, **fields) -> None:
         base = self.users.get(name) or {"name": name, "gecos": "", "shell": "/bin/bash", "create_home": True}
-        defaults = {"locked": False, "password": None, **(V2_DEFAULTS if self.version == 2 else {})}
+        defaults = {
+            "locked": False,
+            "password": None,
+            **(V2_DEFAULTS if self.version >= 2 else {}),
+            **(V3_DEFAULTS if self.version >= 3 else {}),
+        }
         self.users[name] = {**defaults, **base, **fields}
 
     def delete(self, name: str, *, remove_home: bool, kill_sessions: bool) -> None:
@@ -73,7 +79,7 @@ class Publisher:
             "users": list(self.users.values()),
             "deleted": self.deleted,
         }
-        if self.version == 2:
+        if self.version >= 2:
             body["groups"] = list(self.groups.values())
         doc = json.dumps(body)
         signature = sign_raw(self.browser.signing_key, b"pm:state:v1\n" + doc.encode())
@@ -86,11 +92,15 @@ class Publisher:
     def apply(self) -> dict:
         """Publish, let the agent run one cycle, and return the machine's report."""
         self.publish()
-        result = self.machine("timeout 6 pm-agent run", check=False)
-        assert result.returncode == 124, result.stderr
-        report = self.browser.api.get(f"/api/hosts/{self.host['id']}").json()["report"]
+        report = self.check()
         assert report["applied_generation"] == self.generation, report
         return report
+
+    def check(self) -> dict:
+        """Let the agent run one cycle without publishing anything; return its report."""
+        result = self.machine("timeout 6 pm-agent run", check=False)
+        assert result.returncode == 124, result.stderr
+        return self.browser.api.get(f"/api/hosts/{self.host['id']}").json()["report"]
 
 
 def ssh_password(machine, user: str, password: str):

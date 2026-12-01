@@ -10,6 +10,10 @@ from pm_agent.service import Agent
 from pm_agent.storage import Store
 
 
+def NO_DRIFT(*_args, **_kwargs):  # noqa: N802 (used like a constant)
+    return {"users": {}, "groups": {}}
+
+
 class FakeApplier:
     """Records what would be applied; results are scripted per call."""
 
@@ -45,6 +49,7 @@ def agent(server, insecure_config, tmp_path):
         os_release=lambda: ("Ubuntu", "24.04"),
         wall_clock=lambda: clock["wall"],
         applier_factory=FakeApplier,
+        drift_check=NO_DRIFT,
     )
     a.clock_state = clock
     return a
@@ -142,9 +147,28 @@ def test_state_survives_restart(server, agent, insecure_config):
         collect=lambda **_: {"users": []},
         os_release=lambda: ("Ubuntu", "24.04"),
         applier_factory=FakeApplier,
+        drift_check=NO_DRIFT,
     )
     restarted.run_once()
     assert len(FakeApplier.calls) == 1
     state = agent.store.load_state()
     assert state["managed"] == {"alice": {"uid": 1000}} and state["applied_generation"] == 1
     assert "error" not in state["results"]
+
+
+def test_drift_and_protected_users_are_reported(server, agent):
+    """FR-15: drift is worked out from what was applied and sent with every report."""
+    seen = []
+
+    def check(managed, managed_groups, *, allowed_groups):
+        seen.append((dict(managed), tuple(allowed_groups)))
+        return {"users": {"alice": [{"field": "shell", "expected": "/bin/bash", "actual": "/bin/sh"}]}, "groups": {}}
+
+    agent.drift_check = check
+    agent.config = Config(allow_insecure_http=True, never_touch=("ops",))
+    publish(server, agent, 1, [doc_user("alice")])
+    agent.run_once()
+    report = last_report(server)
+    assert report["inventory"]["drift"]["users"]["alice"][0]["actual"] == "/bin/sh"
+    assert report["inventory"]["limits"]["protected"] == ["ops"]
+    assert seen[-1][0] == {"alice": {"uid": 1000}} and "sudo" in seen[-1][1]

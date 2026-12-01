@@ -63,6 +63,8 @@ export interface HostInfo {
   last_seen_ip: string | null;
   online: boolean;
   user_count: number | null;
+  /** Overall status (agent 0.4+); null until the machine has reported. */
+  sync?: 'synced' | 'pending' | 'failed' | 'drift' | 'refused' | null;
 }
 
 export interface InventoryUser {
@@ -76,7 +78,11 @@ export interface InventoryUser {
   password_set: boolean;
   account_expires: string | null;
   password_max_days: number | null;
+  /** Agent 0.4+. */
+  password_warn_days?: number | null;
   ssh_key_count: number | null;
+  /** Public keys found (agent 0.4+), so the user can be adopted with them; null if unknown. */
+  ssh_keys?: string[] | null;
   /** Created by the app (and so changeable by it). */
   managed: boolean;
 }
@@ -94,6 +100,34 @@ export interface AgentLimits {
   groups: string[];
   /** Allowed shells that are installed. */
   shells: string[];
+  /** never_touch: users the app may not adopt (agent 0.4+). */
+  protected?: string[];
+}
+
+export type DriftField =
+  | 'exists'
+  | 'uid'
+  | 'gid'
+  | 'gecos'
+  | 'shell'
+  | 'locked'
+  | 'expires'
+  | 'max_days'
+  | 'warn_days'
+  | 'sudo'
+  | 'groups'
+  | 'ssh_keys';
+
+/** One setting that no longer matches what the agent applied (FR-15). */
+export interface DriftItem {
+  field: DriftField;
+  expected: unknown;
+  actual: unknown;
+}
+
+export interface InventoryDrift {
+  users: Record<string, DriftItem[]>;
+  groups: Record<string, DriftItem[]>;
 }
 
 export interface UserResult {
@@ -113,7 +147,12 @@ export interface ApplyResults {
 export interface HostReport {
   received_at: string;
   applied_generation: number;
-  inventory: { users: InventoryUser[]; groups?: InventoryGroup[]; limits?: AgentLimits | null };
+  inventory: {
+    users: InventoryUser[];
+    groups?: InventoryGroup[];
+    limits?: AgentLimits | null;
+    drift?: InventoryDrift | null;
+  };
   results: ApplyResults | null;
 }
 

@@ -396,8 +396,125 @@ def test_group_results_and_limits_are_stored(client, trusted):
     }
     assert agent.client.post("/api/agent/report", json=body, headers=agent.headers).status_code == 204
     report = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()["report"]
-    assert report["inventory"]["limits"] == {"groups": ["sudo", "users"], "shells": ["/bin/bash"]}
+    assert report["inventory"]["limits"] == {"groups": ["sudo", "users"], "shells": ["/bin/bash"], "protected": []}
     assert report["inventory"]["groups"][0]["members"] == ["alice"]
     assert report["results"]["groups"][0]["error"] == "groupadd: boom"
     [event] = [e for e in client.get("/api/audit", headers=admin.headers).json() if e["action"] == "changes.applied"]
     assert event["outcome"] == "failure" and event["details"]["groups_failed"] == {"deploy": "groupadd: boom"}
+
+
+# --- Version 3: adoption, drift and re-apply (milestone 4) ---------------------------------
+
+
+def document_v3(host_id: str, generation: int, users=(), groups=()) -> str:
+    users = [{"adopted": False, "reapply": None, **u} for u in users]
+    groups = [{"gid": None, "reapply": None, **g} for g in groups]
+    return document(host_id, generation, users, (), groups).replace('"v":2', '"v":3', 1)
+
+
+def report_body(applied: int, inventory: dict, results=None) -> dict:
+    return {
+        "agent_version": "0.4.0",
+        "os_name": "Ubuntu",
+        "os_version": "24.04",
+        "applied_generation": applied,
+        "inventory": inventory,
+        "results": results,
+    }
+
+
+def test_version_3_adoption_and_reapply_are_described(client, trusted):
+    admin, _, pub = trusted
+    alice = user_v2(adopted=True, password=None, ssh_keys=[ED25519])
+    resp = pub.put(1, doc=document_v3(pub.host_id, 1, [alice], [{"name": "deploy"}]))
+    assert resp.status_code == 201, resp.text
+    second = document_v3(pub.host_id, 2, [{**alice, "shell": "/bin/sh", "reapply": 2}], [{"name": "deploy"}])
+    assert pub.put(2, doc=second).status_code == 201
+    third = document_v3(
+        pub.host_id, 3, [{**alice, "shell": "/bin/sh", "reapply": 2}], [{"name": "deploy", "reapply": 3}]
+    )
+    assert pub.put(3, doc=third).status_code == 201
+    events = client.get("/api/audit", headers=admin.headers).json()
+    [adopted] = [e for e in events if e["action"] == "user.adopted"]
+    assert adopted["target"] == "alice" and adopted["details"]["ssh_keys"] == [f"{ED25519_FP} (alice@laptop)"]
+    changes = [e["details"]["changes"] for e in events if e["action"] == "user.updated"]
+    assert changes[-1] == ["shell: /bin/bash → /bin/sh", "settings re-applied to the machine"]
+    assert [e["target"] for e in events if e["action"] == "group.reapplied"] == ["deploy"]
+
+
+@pytest.mark.parametrize("bad", [{"adopted": "yes"}, {"reapply": 0}])
+def test_version_3_fields_are_validated(client, trusted, bad):
+    _, _, pub = trusted
+    assert pub.put(1, doc=document_v3(pub.host_id, 1, [user_v2(**bad)])).status_code == 422
+
+
+def test_version_3_fields_need_version_3(client, trusted):
+    _, _, pub = trusted
+    assert pub.put(1, [user_v2(adopted=True)], groups=[]).status_code == 422
+    assert pub.put(1, [user_v2()], groups=[{"name": "deploy", "gid": None, "reapply": 1}]).status_code == 422
+
+
+def test_drift_is_stored_audited_and_summarised(client, trusted):
+    admin, agent, pub = trusted
+    pub.put(1, [user_v2(ssh_keys=[ED25519])], groups=[])
+    hosts = client.get("/api/hosts", headers=admin.headers).json()
+    assert hosts[0]["sync"] is None  # not reported yet
+
+    def send(inventory, results=None):
+        resp = agent.client.post("/api/agent/report", json=report_body(1, inventory, results), headers=agent.headers)
+        assert resp.status_code == 204, resp.text
+        return client.get("/api/hosts", headers=admin.headers).json()[0]["sync"]
+
+    applied = {"generation": 1, "users": [{"name": "alice", "status": "applied"}]}
+    inventory = {"users": [{**ALICE, "managed": True}], "groups": []}
+    assert send(inventory, applied) == "synced"
+
+    drift = {
+        "users": {
+            "alice": [
+                {"field": "shell", "expected": "/bin/bash", "actual": "/bin/zsh"},
+                {"field": "ssh_keys", "expected": [ED25519], "actual": []},
+            ]
+        },
+        "groups": {"deploy": [{"field": "exists", "expected": True, "actual": False}]},
+    }
+    assert send({**inventory, "drift": drift}) == "drift"
+    assert send({**inventory, "drift": drift}) == "drift"  # reported again: not audited twice
+    events = [e for e in client.get("/api/audit", headers=admin.headers).json() if e["action"] == "drift.detected"]
+    assert sorted((e["target"], e["details"]["kind"], e["outcome"]) for e in events) == [
+        ("alice", "user", "drift"),
+        ("deploy", "group", "drift"),
+    ]
+    [alice] = [e for e in events if e["target"] == "alice"]
+    assert alice["details"]["items"][1] == {"field": "ssh_keys", "expected": [ED25519_FP], "actual": []}
+    assert "AAAAC3Nza" not in json.dumps(events)  # keys by fingerprint only
+
+    detail = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()
+    assert (
+        detail["sync"] == "drift"
+        and detail["report"]["inventory"]["drift"]["users"]["alice"][0]["actual"] == "/bin/zsh"
+    )
+
+    # A newer document not yet applied: pending. A failure at the applied generation: failed.
+    pub.put(2, [user_v2(ssh_keys=[ED25519], shell="/bin/zsh")], groups=[])
+    assert client.get("/api/hosts", headers=admin.headers).json()[0]["sync"] == "pending"
+    failed = {"generation": 2, "users": [{"name": "alice", "status": "failed", "error": "boom"}]}
+    resp = agent.client.post("/api/agent/report", json=report_body(2, inventory, failed), headers=agent.headers)
+    assert resp.status_code == 204
+    assert client.get("/api/hosts", headers=admin.headers).json()[0]["sync"] == "failed"
+    refused = {"generation": 2, "error": "signature check failed", "users": []}
+    agent.client.post("/api/agent/report", json=report_body(2, inventory, refused), headers=agent.headers)
+    assert client.get("/api/hosts", headers=admin.headers).json()[0]["sync"] == "refused"
+
+
+def test_reported_keys_and_bad_drift_are_validated(client, trusted):
+    _, agent, _ = trusted
+    good = {"users": [{**ALICE, "ssh_keys": [ED25519], "password_warn_days": 7}]}
+    assert agent.client.post("/api/agent/report", json=report_body(0, good), headers=agent.headers).status_code == 204
+    for inventory in (
+        {"users": [{**ALICE, "ssh_keys": ["bad\nkey"]}]},
+        {"users": [], "drift": {"users": {"alice": [{"field": "password", "expected": 1, "actual": 2}]}}},
+        {"users": [], "drift": {"users": {"bad name": []}}},
+    ):
+        resp = agent.client.post("/api/agent/report", json=report_body(0, inventory), headers=agent.headers)
+        assert resp.status_code == 422, inventory

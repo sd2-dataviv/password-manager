@@ -2,6 +2,7 @@
 
 Read straight from /etc/passwd, /etc/group and /etc/shadow, so only local accounts are seen
 (not LDAP/SSSD). Password hashes are never reported: only whether a password is set or locked.
+Public SSH keys are reported (so a user can be adopted with their keys), within a size budget.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import re
 import stat
 from datetime import date, timedelta
 
+from . import sshkeys
+
 HUMAN_UID_MIN = 1000
 HUMAN_UID_MAX = 59999
 # Names the server accepts in reports (see backend fleet_schemas.LinuxName).
@@ -18,6 +21,8 @@ _REPORTABLE_NAME = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,31}\$?$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _EPOCH = date(1970, 1, 1)
 MAX_AUTHORIZED_KEYS_BYTES = 1_000_000
+# Reports must stay well under the server's 1 MB request limit.
+KEY_BUDGET_BYTES = 400_000
 
 
 def _path(root: str, absolute: str) -> str:
@@ -48,8 +53,8 @@ def _int(value: str) -> int | None:
         return None
 
 
-def count_authorized_keys(home: str, uid: int) -> int | None:
-    """Number of keys in ~/.ssh/authorized_keys; 0 if absent, None if it is not safe to read.
+def read_authorized_keys(home: str, uid: int) -> str | None:
+    """~/.ssh/authorized_keys; "" if absent, None if it is not safe to read.
 
     The home directory is writable by its user, so refuse symlinks and files owned by anyone
     other than the user or root.
@@ -58,7 +63,7 @@ def count_authorized_keys(home: str, uid: int) -> int | None:
     try:
         st = os.lstat(ssh_dir)
     except FileNotFoundError:
-        return 0
+        return ""
     except OSError:
         return None
     if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (uid, 0):
@@ -70,7 +75,7 @@ def count_authorized_keys(home: str, uid: int) -> int | None:
             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
         )
     except FileNotFoundError:
-        return 0
+        return ""
     except OSError:
         return None  # includes ELOOP for a symlink
     try:
@@ -82,8 +87,7 @@ def count_authorized_keys(home: str, uid: int) -> int | None:
         os.close(fd)
     if len(data) > MAX_AUTHORIZED_KEYS_BYTES:
         return None
-    lines = (line.strip() for line in data.decode("utf-8", errors="replace").splitlines())
-    return sum(1 for line in lines if line and not line.startswith("#"))
+    return data.decode("utf-8", errors="replace")
 
 
 def collect(root: str = "/", *, extra_groups: tuple[str, ...] = ()) -> dict:
@@ -107,6 +111,7 @@ def collect(root: str = "/", *, extra_groups: tuple[str, ...] = ()) -> dict:
 
     users = []
     seen = set()
+    key_budget = KEY_BUDGET_BYTES
     for name, _pw, uid_s, gid_s, gecos, home, shell in (row[:7] for row in passwd):
         uid, gid = _int(uid_s), _int(gid_s)
         if uid is None or not HUMAN_UID_MIN <= uid <= HUMAN_UID_MAX:
@@ -124,6 +129,20 @@ def collect(root: str = "/", *, extra_groups: tuple[str, ...] = ()) -> dict:
         pw_hash = entry[1] if entry else ""
         expire_days = _int(entry[7]) if entry and entry[7] else None
         max_days = _int(entry[4]) if entry and entry[4] else None
+        warn_days = _int(entry[5]) if entry and entry[5] else None
+
+        text = read_authorized_keys(_path(root, home), uid) if home.startswith("/") else None
+        key_count = keys = None
+        if text is not None:
+            lines = [line.strip() for line in text.splitlines()]
+            key_count = sum(1 for line in lines if line and not line.startswith("#"))
+            # Keys without options, wherever they are in the file (adopting a user keeps them).
+            keys = sshkeys.valid_keys(lines)
+            size = sum(len(k) for k in keys)
+            if size > key_budget:
+                keys = None  # over budget: shown as unknown rather than cut short
+            else:
+                key_budget -= size
 
         users.append(
             {
@@ -139,7 +158,9 @@ def collect(root: str = "/", *, extra_groups: tuple[str, ...] = ()) -> dict:
                 if expire_days is not None and expire_days >= 0
                 else None,
                 "password_max_days": max_days if max_days is not None and 0 <= max_days <= 99999 else None,
-                "ssh_key_count": count_authorized_keys(_path(root, home), uid) if home.startswith("/") else None,
+                "password_warn_days": warn_days if warn_days is not None and 0 <= warn_days <= 99999 else None,
+                "ssh_key_count": key_count,
+                "ssh_keys": keys,
             }
         )
     users.sort(key=lambda u: (u["uid"], u["name"]))

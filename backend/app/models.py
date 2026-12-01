@@ -153,6 +153,9 @@ class HostReport(Base):
     inventory: Mapped[dict] = mapped_column(JSONB)
     # Per-user outcome of applying `results["generation"]`; None until a document was applied.
     results: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # "synced", "failed", "drift" or "refused", worked out when the report arrives, so the
+    # machines list doesn't load every inventory. Pending is decided from the generations.
+    sync_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 class HostState(Base):

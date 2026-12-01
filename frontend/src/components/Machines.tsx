@@ -3,6 +3,7 @@ import type { HostInfo, VaultApi } from '../lib/api';
 import { checkHostTrust, createSigningKey, loadSigningKey, type AdminSigningKey, type HostTrust } from '../lib/fleet';
 import { formatRelative } from '../lib/format';
 import { AddMachineDialog } from './AddMachineDialog';
+import { BulkUserDialog } from './BulkUserDialog';
 import { Icon } from './Icon';
 import { MachinePage } from './MachinePage';
 import { useToast } from './Toast';
@@ -31,6 +32,7 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
   const [hosts, setHosts] = useState<HostInfo[] | null>(null);
   const [trust, setTrust] = useState<Map<string, HostTrust>>(new Map());
   const [adding, setAdding] = useState(false);
+  const [bulk, setBulk] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -141,9 +143,16 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
         <p className="meta" title="Machines pin this key when they enroll">
           Your signing key: <span className="mono">{key.fingerprint}</span>
         </p>
-        <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
-          <Icon name="plus" /> Add machine
-        </button>
+        <div className="actions">
+          {hosts && hosts.length > 1 && (
+            <button type="button" className="btn btn-ghost" onClick={() => setBulk(true)}>
+              <Icon name="plus" /> Add user to machines
+            </button>
+          )}
+          <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
+            <Icon name="plus" /> Add machine
+          </button>
+        </div>
       </div>
 
       {hosts === null ? (
@@ -168,6 +177,17 @@ export function Machines({ api, vaultKey, onError, onSavePassword }: MachinesPro
       )}
 
       {adding && <AddMachineDialog api={api} signingKey={key} onClose={() => setAdding(false)} onChanged={refresh} />}
+      {bulk && hosts && (
+        <BulkUserDialog
+          api={api}
+          hosts={hosts}
+          trust={trust}
+          signingKey={key}
+          onSavePassword={onSavePassword}
+          onDone={refresh}
+          onClose={() => setBulk(false)}
+        />
+      )}
     </>
   );
 }
@@ -196,11 +216,23 @@ function MachineRow({ host, trust, onOpen }: { host: HostInfo; trust: HostTrust 
       <div className="entry-badges machine-badges">
         {trust?.state === 'pending' && <span className="badge badge-warn">Needs confirmation</span>}
         {trust?.state === 'tampered' && <span className="badge badge-danger">Key changed</span>}
-        {host.applied_generation < host.desired_generation && (
+        {host.applied_generation < host.desired_generation ? (
           <span className="badge badge-muted" title="Changes are waiting to be applied">
             Pending
           </span>
-        )}
+        ) : host.sync === 'drift' ? (
+          <span className="badge badge-warn" title="Users or groups were changed on the machine by hand">
+            Changed on machine
+          </span>
+        ) : host.sync === 'failed' ? (
+          <span className="badge badge-danger" title="Some changes could not be applied">
+            Failed
+          </span>
+        ) : host.sync === 'refused' ? (
+          <span className="badge badge-danger" title="The machine refused the latest changes">
+            Refused
+          </span>
+        ) : null}
         {host.online ? (
           <span className="badge badge-ok">Online</span>
         ) : (

@@ -1,0 +1,15 @@
+Package: pm-agent
+Version: @VERSION@
+Architecture: all
+Maintainer: Password manager maintainers <maintainers@example.org>
+Installed-Size: @SIZE@
+Depends: python3 (>= 3.10), python3-cryptography, passwd, procps, util-linux
+Section: admin
+Priority: optional
+Homepage: https://github.com/sd2-dataviv/password-manager
+Description: agent that manages local users for the password manager
+ Applies the local users, passwords, sudo rights, groups, SSH keys and expiry
+ that an admin signed in the password manager, and reports the machine's real
+ state, including changes made by hand. It only accepts changes signed with the
+ admin key pinned when the machine was enrolled, connects out over HTTPS and
+ listens on no ports.
