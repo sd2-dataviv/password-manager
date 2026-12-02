@@ -7,7 +7,14 @@
  * fingerprint at enrollment and will only accept changes signed with it. The server only
  * verifies signatures; it can't make them.
  */
-import { ApiError, type HostInfo, type SigningKeyRecord, type SigningKeyUpload } from './api';
+import {
+  ApiError,
+  type HostDetail,
+  type HostInfo,
+  type SigningKeyRecord,
+  type SigningKeyUpload,
+  type WindowsHostReport,
+} from './api';
 import { decryptJson, DEFAULT_KDF_ITERATIONS, derivePassphraseKey, encryptJson, newSalt } from './crypto';
 import { b64decode, b64encode } from './encoding';
 
@@ -195,6 +202,31 @@ export function normalizeFingerprint(text: string): string {
   return /^sha256:/i.test(trimmed) ? `SHA256:${trimmed.slice(7)}` : `SHA256:${trimmed}`;
 }
 
-export function enrollmentCommand(serverUrl: string, token: string, adminFingerprint: string): string {
-  return `sudo pm-agent enroll --server ${serverUrl} --token ${token} --admin-key ${adminFingerprint}`;
+export type MachinePlatform = HostInfo['platform'];
+
+/** The command an admin runs on the machine: in a terminal on Ubuntu, in an administrator PowerShell on Windows. */
+export function enrollmentCommand(
+  serverUrl: string,
+  token: string,
+  adminFingerprint: string,
+  platform: MachinePlatform = 'linux',
+): string {
+  const args = `enroll --server ${serverUrl} --token ${token} --admin-key ${adminFingerprint}`;
+  return platform === 'windows' ? `pm-agent ${args}` : `sudo pm-agent ${args}`;
+}
+
+export function startCommand(platform: MachinePlatform): string {
+  return platform === 'windows' ? 'Start-Service pm-agent' : 'sudo systemctl enable --now pm-agent';
+}
+
+/** Windows 10 stopped getting security updates on 14 October 2025. */
+export function windowsOutOfSupport(host: Pick<HostInfo, 'platform' | 'os_name'>): boolean {
+  return host.platform === 'windows' && /^Windows 10\b/.test(host.os_name);
+}
+
+/** The report of a Windows machine, or null (not reported yet, or not Windows). */
+export function windowsReport(detail: HostDetail | null): WindowsHostReport | null {
+  const report = detail?.report;
+  const inventory = report?.inventory as unknown as { os?: string } | undefined;
+  return report && inventory?.os === 'windows' ? (report as unknown as WindowsHostReport) : null;
 }

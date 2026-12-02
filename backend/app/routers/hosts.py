@@ -77,6 +77,7 @@ def _host_out(
         id=host.id,
         name=host.name,
         hostname=host.hostname,
+        platform=host.platform,
         os_name=host.os_name,
         os_version=host.os_version,
         agent_version=host.agent_version,
@@ -266,6 +267,9 @@ def put_state(
 ) -> HostState:
     """Publish the next generation. It must be signed by the admin key and be exactly current + 1."""
     host = _owned_host(db, owner, host_id, lock=True)  # serializes concurrent publishes
+    if host.platform != "linux":
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "Windows machines can't be changed from the app yet")
     if host.trusted_at is None:
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the machine's fingerprint first")

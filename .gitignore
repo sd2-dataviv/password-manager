@@ -25,3 +25,6 @@ workflow/.env
 
 agent*.zip
 agent_old.zip
+
+# Windows agent build (agent/packaging/windows/build.ps1)
+agent/build/

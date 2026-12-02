@@ -33,12 +33,12 @@ import {
   type DocUser,
   type SyncState,
 } from '../lib/hostState';
-import { describeEvent } from './Activity';
 import { useAssigner } from './AssignContext';
 import { ConfirmFingerprint } from './ConfirmFingerprint';
 import { DriftDialog } from './DriftDialog';
 import { DeleteGroupDialog, GroupDialog } from './GroupDialog';
 import { Icon } from './Icon';
+import { RecentActivity, RemoveMachine } from './MachineParts';
 import { useToast } from './Toast';
 import { DeleteUserDialog, UserDialog, type SavePassword, type UserDialogMode } from './UserDialog';
 
@@ -81,9 +81,6 @@ export function MachinePage({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [busyUser, setBusyUser] = useState<string | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState(false);
-  const [removing, setRemoving] = useState(false);
-  const [removeError, setRemoveError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -147,18 +144,6 @@ export function MachinePage({
       notify(err instanceof Error ? err.message : 'Could not save the change.', 'error');
     } finally {
       setBusyUser(null);
-    }
-  }
-
-  async function remove() {
-    setRemoving(true);
-    setRemoveError(null);
-    try {
-      await api.removeHost(host.id);
-      onRemoved(host);
-    } catch (err) {
-      setRemoveError(err instanceof Error ? err.message : 'Could not remove the machine.');
-      setRemoving(false);
     }
   }
 
@@ -440,46 +425,9 @@ export function MachinePage({
         </dl>
       </section>
 
-      {events.length > 0 && (
-        <section className="card spaced-below">
-          <h3>Recent activity</h3>
-          <ul className="activity-list compact">
-            {events.map((e) => (
-              <li key={e.id}>
-                <span>{describeEvent(e)}</span>
-                <time className="meta" dateTime={e.occurred_at} title={formatDateTime(e.occurred_at)}>
-                  {formatRelative(e.occurred_at)}
-                </time>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      <RecentActivity events={events} />
 
-      <section className="card">
-        {confirmRemove ? (
-          <div className="confirm-bar">
-            <span>Remove “{host.name}”? Users already on it stay; it just stops receiving changes.</span>
-            <div className="actions">
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmRemove(false)}>
-                Cancel
-              </button>
-              <button type="button" className="btn btn-danger btn-sm" onClick={remove} disabled={removing}>
-                {removing ? 'Removing…' : 'Remove'}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <button type="button" className="btn btn-danger-text" onClick={() => setConfirmRemove(true)}>
-            Remove machine
-          </button>
-        )}
-        {removeError && (
-          <p className="form-error spaced-above" role="alert">
-            {removeError}
-          </p>
-        )}
-      </section>
+      <RemoveMachine api={api} host={host} keeps="Users already on it stay" onRemoved={onRemoved} />
 
       {dialog &&
         desired &&

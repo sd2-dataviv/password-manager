@@ -13,8 +13,11 @@ import {
   passphraseProtection,
   unlockWithPassphrase,
   signText,
+  startCommand,
   trustMessage,
   verifyText,
+  windowsOutOfSupport,
+  windowsReport,
   type SigningKeyStore,
 } from './fleet';
 
@@ -48,6 +51,7 @@ function host(overrides: Partial<HostInfo> = {}): HostInfo {
     id: VECTOR.hostId,
     name: 'web-01',
     hostname: 'web-01',
+    platform: 'linux',
     os_name: 'Ubuntu',
     os_version: '24.04',
     agent_version: '0.1.0',
@@ -168,5 +172,27 @@ describe('helpers', () => {
     expect(enrollmentCommand('https://vault.example.com', 'pme_x', 'SHA256:y')).toBe(
       'sudo pm-agent enroll --server https://vault.example.com --token pme_x --admin-key SHA256:y',
     );
+    expect(enrollmentCommand('https://vault.example.com', 'pme_x', 'SHA256:y', 'windows')).toBe(
+      'pm-agent enroll --server https://vault.example.com --token pme_x --admin-key SHA256:y',
+    );
+    expect(startCommand('linux')).toBe('sudo systemctl enable --now pm-agent');
+    expect(startCommand('windows')).toBe('Start-Service pm-agent');
+  });
+
+  it('flags Windows 10, which no longer gets security updates', () => {
+    expect(windowsOutOfSupport(host({ platform: 'windows', os_name: 'Windows 10 Pro' }))).toBe(true);
+    expect(windowsOutOfSupport(host({ platform: 'windows', os_name: 'Windows 11 Pro' }))).toBe(false);
+    expect(windowsOutOfSupport(host({ platform: 'windows', os_name: 'Windows 100' }))).toBe(false);
+    expect(windowsOutOfSupport(host({ os_name: 'Windows 10 Pro' }))).toBe(false);
+  });
+
+  it('reads a Windows report only from a Windows inventory', () => {
+    const base = { received_at: '2026-12-02T00:00:00Z', applied_generation: 0, results: null };
+    const windows = { os: 'windows', users: [], groups: [], edition: 'Core', remote_desktop: false };
+    expect(windowsReport(null)).toBeNull();
+    expect(windowsReport({ ...host(), report: null })).toBeNull();
+    expect(windowsReport({ ...host(), report: { ...base, inventory: { users: [] } } })).toBeNull();
+    const detail = { ...host({ platform: 'windows' }), report: { ...base, inventory: windows as never } };
+    expect(windowsReport(detail)?.inventory.edition).toBe('Core');
   });
 });

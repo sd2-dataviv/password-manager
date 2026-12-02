@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import type { EnrollmentToken, HostInfo, VaultApi } from '../lib/api';
 import { CLIPBOARD_CLEAR_MS, copySecret } from '../lib/clipboard';
-import { enrollmentCommand, type AdminSigningKey } from '../lib/fleet';
+import { enrollmentCommand, startCommand, type AdminSigningKey, type MachinePlatform } from '../lib/fleet';
 import { formatRelative } from '../lib/format';
 import { ConfirmFingerprint } from './ConfirmFingerprint';
 import { Icon } from './Icon';
@@ -27,6 +27,7 @@ export function AddMachineDialog({ api, signingKey, onClose, onChanged }: AddMac
   const notify = useToast();
   const [step, setStep] = useState<Step>({ kind: 'name' });
   const [name, setName] = useState('');
+  const [platform, setPlatform] = useState<MachinePlatform>('linux');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expired, setExpired] = useState(false);
@@ -88,9 +89,31 @@ export function AddMachineDialog({ api, signingKey, onClose, onChanged }: AddMac
     <Modal title="Add a machine" onClose={onClose} wide>
       {step.kind === 'name' && (
         <form className="form" onSubmit={createToken}>
+          <div className="segmented" role="tablist" aria-label="System">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={platform === 'linux'}
+              className={platform === 'linux' ? 'active' : ''}
+              onClick={() => setPlatform('linux')}
+            >
+              Ubuntu
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={platform === 'windows'}
+              className={platform === 'windows' ? 'active' : ''}
+              onClick={() => setPlatform('windows')}
+            >
+              Windows
+            </button>
+          </div>
           <p className="meta">
-            Supported: Ubuntu 22.04 and 24.04. The machine only needs outbound HTTPS access to this site; no ports are
-            opened on it.
+            {platform === 'windows'
+              ? 'Supported: Windows 10 and 11 (Home, Pro, Enterprise and Education), not joined to a domain. For now the app shows the machine’s local accounts; it doesn’t change them yet.'
+              : 'Supported: Ubuntu 22.04 and 24.04.'}{' '}
+            The machine only needs outbound HTTPS access to this site; no ports are opened on it.
           </p>
           <div className="field">
             <label htmlFor="machine-name">Name</label>
@@ -124,21 +147,33 @@ export function AddMachineDialog({ api, signingKey, onClose, onChanged }: AddMac
       {step.kind === 'command' && (
         <div className="form">
           <ol className="steps">
+            {platform === 'windows' ? (
+              <li>
+                <strong>Install the agent.</strong> Copy <code>pm-agent.msi</code> (built by this project's CI) to the
+                machine and run it. Windows may warn that the installer is from an unknown publisher: it isn't signed
+                yet.
+              </li>
+            ) : (
+              <li>
+                <strong>Install the agent.</strong> Copy the <code>agent</code> folder from this project to the machine
+                and run <code>sudo ./install.sh</code> in it.
+              </li>
+            )}
             <li>
-              <strong>Install the agent.</strong> Copy the <code>agent</code> folder from this project to the machine
-              and run <code>sudo ./install.sh</code> in it.
-            </li>
-            <li>
-              <strong>Run this command on the machine.</strong> It works once and expires{' '}
-              {formatRelative(step.token.expires_at)}.
+              <strong>
+                {platform === 'windows'
+                  ? 'Open PowerShell as administrator and run this command.'
+                  : 'Run this command on the machine.'}
+              </strong>{' '}
+              It works once and expires {formatRelative(step.token.expires_at)}.
               <CommandBlock
-                text={enrollmentCommand(window.location.origin, step.token.token, signingKey.fingerprint)}
+                text={enrollmentCommand(window.location.origin, step.token.token, signingKey.fingerprint, platform)}
                 onCopy={copy}
               />
             </li>
             <li>
               <strong>Start the agent:</strong>
-              <CommandBlock text="sudo systemctl enable --now pm-agent" onCopy={copy} />
+              <CommandBlock text={startCommand(platform)} onCopy={copy} />
             </li>
           </ol>
           {expired ? (

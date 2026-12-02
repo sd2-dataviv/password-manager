@@ -90,6 +90,8 @@ export interface HostInfo {
   id: string;
   name: string;
   hostname: string;
+  /** Fixed at enrollment. Windows machines are shown read-only for now (milestone W1). */
+  platform: 'linux' | 'windows';
   os_name: string;
   os_version: string;
   agent_version: string;
@@ -198,6 +200,55 @@ export interface HostReport {
   results: ApplyResults | null;
 }
 
+/** A local account on a Windows machine, as its agent reports it. */
+export interface WindowsUser {
+  name: string;
+  sid: string;
+  /** Below 1000 for built-in accounts (Administrator is 500). */
+  rid: number;
+  full_name: string;
+  description: string;
+  disabled: boolean;
+  locked_out: boolean;
+  /** Member of Administrators. */
+  admin: boolean;
+  /** English names for built-in groups. */
+  groups: string[];
+  /** First day the account no longer works. */
+  expires: string | null;
+  password_never_expires: boolean;
+  password_required: boolean;
+  must_change_password: boolean;
+  password_last_set: string | null;
+  last_logon: string | null;
+  /** Signed in with a Microsoft account; null if unknown. */
+  microsoft_account: boolean | null;
+  builtin: boolean;
+  managed: boolean;
+}
+
+export interface WindowsGroup {
+  name: string;
+  sid: string;
+  builtin: boolean;
+  members: string[];
+  managed: boolean;
+  /** What this Windows calls a built-in group, when it isn't the English name. */
+  local_name?: string | null;
+}
+
+export interface WindowsInventory {
+  os: 'windows';
+  /** EditionID, e.g. "Professional", or "Core" for Home. */
+  edition: string;
+  /** False on Home editions. */
+  remote_desktop: boolean;
+  users: WindowsUser[];
+  groups: WindowsGroup[];
+  policy: { min_length: number; max_age_days: number | null; min_age_days: number; history: number };
+  limits?: { groups: string[]; protected: string[] } | null;
+}
+
 export interface HostStateRecord {
   generation: number;
   /** The exact JSON text that was signed. */
@@ -208,6 +259,10 @@ export interface HostStateRecord {
 
 export interface HostDetail extends HostInfo {
   report: HostReport | null;
+}
+
+export interface WindowsHostReport extends Omit<HostReport, 'inventory'> {
+  inventory: WindowsInventory;
 }
 
 export interface AuditEvent {

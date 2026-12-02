@@ -108,7 +108,7 @@ class AdminSigningKey(Base):
 
 
 class Host(Base):
-    """An Ubuntu machine whose agent has enrolled."""
+    """An Ubuntu or Windows machine whose agent has enrolled."""
 
     __tablename__ = "hosts"
 
@@ -116,6 +116,8 @@ class Host(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(64))
     hostname: Mapped[str] = mapped_column(String(253))
+    # "linux" or "windows", fixed at enrollment: which inventory and documents the agent speaks.
+    platform: Mapped[str] = mapped_column(String(16), default="linux", server_default="linux")
     os_name: Mapped[str] = mapped_column(String(64))
     os_version: Mapped[str] = mapped_column(String(32))
     agent_version: Mapped[str] = mapped_column(String(32))

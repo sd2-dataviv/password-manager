@@ -74,6 +74,46 @@ def test_config_not_owned_by_root_is_rejected(tmp_path):
         load_config(path)
 
 
+def test_windows_defaults(tmp_path):
+    config = load_config(str(tmp_path / "missing.conf"), windows=True)
+    assert config.allowed_groups == ("Remote Desktop Users",)  # decision W-Q3
+    assert config.allowed_shells == ()
+
+
+def test_shipped_windows_config_file_matches_defaults(tmp_path):
+    shipped = os.path.join(os.path.dirname(__file__), "..", "packaging", "windows", "agent.conf")
+    with open(shipped) as f:
+        path = write_conf(tmp_path, f.read(), mode=0o666)  # Windows: the folder's ACL protects it instead
+    assert load_config(path, windows=True) == load_config(str(tmp_path / "missing.conf"), windows=True)
+
+
+def test_windows_config_is_parsed(tmp_path):
+    path = write_conf(
+        tmp_path,
+        "[safety]\nallowed_groups = Remote Desktop Users, Hyper-V Administrators, Lab PCs\n"
+        "allowed_shells = /bin/bash\nnever_touch = Backup Admin, svc.sql\n",
+    )
+    config = load_config(path, windows=True)
+    assert config.allowed_groups == ("Remote Desktop Users", "Hyper-V Administrators", "Lab PCs")
+    assert config.never_touch == ("Backup Admin", "svc.sql")
+    assert config.allowed_shells == ()  # no login shells on Windows
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[safety]\nallowed_groups = Administrators\n", "administrator switch"),
+        ("[safety]\nallowed_groups = administrators\n", "administrator switch"),
+        ("[safety]\nallowed_groups = bad|name\n", "invalid group"),
+        ("[safety]\nnever_touch = a-name-longer-than-twenty\n", "invalid account"),
+        ("[safety]\nnever_touch = ...\n", "invalid account"),
+    ],
+)
+def test_invalid_windows_config_is_rejected(tmp_path, text, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(write_conf(tmp_path, text), windows=True)
+
+
 # --- Storage -------------------------------------------------------------------------------
 
 

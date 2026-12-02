@@ -1,6 +1,6 @@
 # pm-agent operator guide
 
-For whoever installs and looks after `pm-agent` on Ubuntu machines. The design and threat model are in [linux-user-management.md](linux-user-management.md).
+For whoever installs and looks after `pm-agent` on Ubuntu machines, and on Windows machines ([below](#windows-machines)). The design and threat model are in [linux-user-management.md](linux-user-management.md) and [windows-user-management.md](windows-user-management.md).
 
 ## What the agent does
 
@@ -143,3 +143,81 @@ Before relying on a new version, on one real Ubuntu machine:
 5. On the machine, run `sudo usermod --shell /bin/sh <user>`. Within a minute the user shows *Changed on machine*. **Review → Re-apply** puts `/bin/bash` back.
 6. Create a user by hand (`sudo useradd -m bob`), **Adopt** them in the app, and check they are now listed as managed.
 7. Delete both users (home directories kept unless you choose otherwise). Check **Activity** lists every step.
+
+## Windows machines
+
+Windows 10 and 11 machines that aren't joined to a domain can be added too. For now (milestone W1 of [windows-user-management.md](windows-user-management.md)) the app only **shows** their local accounts, groups and password policy; it doesn't change anything on them yet.
+
+### Install
+
+1. Build the installer on any Windows machine with Python 3.12 and the WiX tool, or download `pm-agent-msi` from the latest CI run:
+
+   ```powershell
+   dotnet tool install --global wix --version 5.0.2
+   wix extension add --global WixToolset.Util.wixext/5.0.2
+   powershell -ExecutionPolicy Bypass -File agent\packaging\windows\build.ps1   # writes agent\dist\pm-agent-<version>-x64.msi
+   ```
+
+2. Copy `pm-agent-<version>-x64.msi` to the machine and run it (or `msiexec /i pm-agent-0.5.0-x64.msi /qn` in an administrator PowerShell). The installer isn't signed yet, so Windows SmartScreen may warn about an unknown publisher: choose **More info → Run anyway**.
+3. In the app, open **Machines → Add machine**, choose **Windows**, and run the `pm-agent enroll …` command it shows in a **new administrator PowerShell** (a new one, so it sees the updated `PATH`).
+4. Type the **agent key fingerprint** the command printed into the app.
+5. Start the agent: `Start-Service pm-agent`. It starts by itself after every reboot.
+
+What gets installed:
+
+| Where | What |
+| --- | --- |
+| `C:\Program Files\pm-agent\` | The agent, its own copy of Python 3.12, and `pm-agent.cmd` (on the system `PATH`) |
+| Service `pm-agent` | *Password manager agent*, runs as LocalSystem, starts automatically, restarts after a crash |
+| `C:\ProgramData\pm-agent\` | `agent.conf`, the enrollment and key (`state\`), and the service logs (`logs\`). Only SYSTEM and Administrators can open it. |
+
+### Local settings: `C:\ProgramData\pm-agent\agent.conf`
+
+The same format as on Ubuntu, without shells:
+
+```ini
+[safety]
+# Groups the app may add accounts to, by English name (matched by SID, so any Windows language works).
+allowed_groups = Remote Desktop Users
+# Accounts it must never change, besides built-in accounts and Microsoft accounts.
+never_touch = Backup Admin
+```
+
+`Administrators` can't be listed: being an administrator is a separate switch on each account. After editing, `Restart-Service pm-agent`.
+
+### Day to day
+
+```powershell
+pm-agent status                      # enrollment, fingerprints (administrator PowerShell)
+Get-Service pm-agent                 # Running?
+Get-Content C:\ProgramData\pm-agent\logs\pm-agent-service.err.log -Tail 50   # the agent logs to stderr
+```
+
+### Upgrade
+
+Run the new MSI. The service is stopped, upgraded and started again; `agent.conf` and the enrollment are kept.
+
+### Remove
+
+1. In the app, open the machine and choose **Remove machine**.
+2. On the machine, uninstall *pm-agent* from **Settings → Apps**, or `msiexec /x pm-agent-<version>-x64.msi /qn`.
+3. To forget the enrollment and settings too, delete `C:\ProgramData\pm-agent` (it holds the agent's private key).
+
+### Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `pm-agent: must be run from an administrator PowerShell` | Right-click PowerShell → **Run as administrator**. |
+| `pm-agent` is not recognized | Open a new PowerShell after installing, or run `& "$env:ProgramFiles\pm-agent\pm-agent.cmd"`. |
+| The service stops right after starting | Not enrolled yet, removed in the app, or a mistake in `agent.conf`. The reason is at the end of `logs\pm-agent-service.err.log`. |
+| `CryptUnprotectData … copied from another machine` | `C:\ProgramData\pm-agent` was restored on a different machine. Delete its `state` folder and enroll again. |
+| Machine shows *Offline* | No check-in for 2 minutes. Check that the machine can reach the app's URL, and the service logs. |
+
+### Acceptance checklist (W1)
+
+1. Install the MSI on a Windows 11 machine and on a Windows 10 one. `pm-agent --version` shows 0.5.0.
+2. Enroll each from the app and confirm the fingerprint. `Start-Service pm-agent`; the machines show *Online*, and the Windows 10 one *Out of support*.
+3. Each machine page lists the local accounts (yours, *Administrator* as built-in and disabled), the Administrators and Remote Desktop Users groups, and the password policy that `net accounts` shows.
+4. Create an account by hand (`net user test1 /add`, then `net localgroup "Remote Desktop Users" test1 /add`). Within a minute it appears, with its group.
+5. Check that `C:\ProgramData\pm-agent` can't be opened from a non-administrator account.
+6. Remove the machine in the app: the service stops by itself (*removed*), and uninstalling leaves no service and no `C:\Program Files\pm-agent`.

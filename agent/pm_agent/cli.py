@@ -1,9 +1,8 @@
-"""pm-agent command line: enroll, run, status."""
+"""pm-agent command line: enroll, run, status. The same on Ubuntu and Windows (see platform.py)."""
 
 from __future__ import annotations
 
 import argparse
-import fcntl
 import logging
 import os
 import signal
@@ -12,13 +11,16 @@ import sys
 import threading
 from datetime import datetime, timezone
 
-from . import __version__, inventory, keys
+from . import __version__, keys, platform
 from .config import DEFAULT_CONFIG_PATH, DEFAULT_STATE_DIR, ConfigError, load_config
 from .http import ApiClient, ApiError, Unauthorized
 from .service import Agent
 from .storage import Identity, Store
 
-EX_CONFIG = 78  # the systemd unit has RestartPreventExitStatus=78
+# The service stops (no restart loop) on this code: 78 for systemd, 0 for WinSW (platform.py).
+EX_STOP = platform.EX_STOP
+# Interactive commands that can't go ahead: 78 on Ubuntu as before; on Windows a plain failure.
+EX_CONFIG = 1 if platform.WINDOWS else 78
 
 
 def _fail(message: str, code: int = 1) -> int:
@@ -41,7 +43,7 @@ def cmd_enroll(args, config, store: Store) -> int:
 
     key = keys.generate_agent_key()
     public_key = keys.public_key_b64(key)
-    os_name, os_version = inventory.os_release()
+    os_name, os_version = platform.os_release()
     try:
         client = ApiClient(args.server, allow_insecure_http=config.allow_insecure_http, ca_file=config.ca_file)
         _status, body = client.request(
@@ -55,6 +57,7 @@ def cmd_enroll(args, config, store: Store) -> int:
                 "os_name": os_name,
                 "os_version": os_version,
                 "agent_version": __version__,
+                "platform": platform.NAME,
             },
         )
     except Unauthorized as exc:
@@ -92,7 +95,7 @@ def cmd_enroll(args, config, store: Store) -> int:
         f'Enrolled as "{identity.name}" (machine id {identity.host_id}).\n\n'
         f"  Agent key fingerprint: {keys.fingerprint(public_key)}\n\n"
         "Enter this fingerprint in the password manager to finish adding the machine.\n"
-        "Then start the agent:  sudo systemctl enable --now pm-agent"
+        f"Then start the agent:  {platform.START_HINT}"
     )
     return 0
 
@@ -100,28 +103,23 @@ def cmd_enroll(args, config, store: Store) -> int:
 def cmd_run(args, config, store: Store) -> int:
     identity = store.load_identity()
     if identity is None:
-        return _fail("not enrolled; run `pm-agent enroll` first", EX_CONFIG)
+        return _fail("not enrolled; run `pm-agent enroll` first", EX_STOP)
     # Only one agent may apply changes: two would race on the same users and report over each
     # other (e.g. an old process left running after an upgrade). The lock is released on exit.
+    store.ensure_directory()
     lock = open(os.path.join(store.directory, "run.lock"), "w")  # held until the process exits
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return _fail(
-            "another pm-agent is already running (see `pgrep -af pm-agent`; stop it or "
-            "`sudo systemctl restart pm-agent`)",
-            EX_CONFIG,
-        )
-    agent = Agent(config, store, identity)
+    if not platform.lock_exclusive(lock):
+        return _fail(f"another pm-agent is already running (stop it, or `{platform.RESTART_HINT}`)", EX_STOP)
+    agent = Agent(config, store, identity, **platform.agent_options(config))
     stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in platform.STOP_SIGNALS:
         signal.signal(sig, lambda *_: stop.set())
     try:
         agent.run_forever(stop)
     except Unauthorized:
         return _fail(
             "the server no longer recognises this machine (it was removed). Enroll it again to reconnect.",
-            EX_CONFIG,
+            EX_STOP,
         )
     return 0
 
@@ -151,7 +149,9 @@ def cmd_status(args, config, store: Store) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="pm-agent", description="Password manager agent for local Ubuntu users.")
+    parser = argparse.ArgumentParser(
+        prog="pm-agent", description="Password manager agent for local users on Ubuntu and Windows."
+    )
     parser.add_argument("--version", action="version", version=f"pm-agent {__version__}")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help=argparse.SUPPRESS)
     parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help=argparse.SUPPRESS)
@@ -164,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("--force", action="store_true", help="replace an existing enrollment")
     enroll.set_defaults(func=cmd_enroll)
 
-    sub.add_parser("run", help="run the agent (used by the systemd service)").set_defaults(func=cmd_run)
+    sub.add_parser("run", help="run the agent (used by the service)").set_defaults(func=cmd_run)
     sub.add_parser("status", help="show this machine's enrollment").set_defaults(func=cmd_status)
     return parser
 
@@ -172,10 +172,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    if os.geteuid() != 0:
-        return _fail("must be run as root (use sudo)")
+    if not platform.is_privileged():
+        return _fail(platform.PRIVILEGE_HINT)
+    stop_code = EX_STOP if args.command == "run" else EX_CONFIG
     try:
+        platform.prepare(args.config, args.state_dir)
         config = load_config(args.config)
-    except ConfigError as exc:
-        return _fail(str(exc), EX_CONFIG)
-    return args.func(args, config, Store(args.state_dir))
+    except (ConfigError, OSError) as exc:
+        return _fail(str(exc), stop_code)
+    return args.func(args, config, platform.make_store(args.state_dir))

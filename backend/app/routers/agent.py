@@ -1,4 +1,4 @@
-"""API used by pm-agent on each Ubuntu machine. Agents authenticate with their own bearer token,
+"""API used by pm-agent on each Ubuntu or Windows machine. Agents authenticate with their own bearer token,
 which lets them read their machine's state and report back, and nothing else."""
 
 import hmac
@@ -14,7 +14,7 @@ from .. import audit
 from ..deps import AppSettings, DbSession
 from ..desired_state import key_fingerprint
 from ..fleet_crypto import InvalidKey, fingerprint, load_p256_public_key
-from ..fleet_schemas import AgentEnrollRequest, AgentEnrollResponse, AgentReport
+from ..fleet_schemas import AgentEnrollRequest, AgentEnrollResponse, AgentReport, WindowsInventory
 from ..models import AdminSigningKey, EnrollmentToken, Host, HostReport, HostState, utcnow
 from ..ratelimit import hit, rate_limit
 from ..security import hash_token, new_session_token
@@ -102,6 +102,7 @@ def enroll(body: AgentEnrollRequest, db: DbSession, settings: AppSettings, reque
         user_id=token.user_id,
         name=token.name,
         hostname=body.hostname,
+        platform=body.platform,
         os_name=body.os_name,
         os_version=body.os_version,
         agent_version=body.agent_version,
@@ -124,6 +125,7 @@ def enroll(body: AgentEnrollRequest, db: DbSession, settings: AppSettings, reque
         host=host,
         details={
             "hostname": host.hostname,
+            "platform": host.platform,
             "os": f"{host.os_name} {host.os_version}",
             "agent_version": host.agent_version,
             "agent_key_fingerprint": host.agent_key_fingerprint,
@@ -233,6 +235,12 @@ def _audit_drift(db: DbSession, host: Host, old: dict, new: dict, request: Reque
 def report(body: AgentReport, host: CurrentHost, db: DbSession, request: Request) -> Response:
     """The machine's real state (FR-15) and how applying the latest document went. Overwrites the
     previous report; a change in the results is recorded in the audit log."""
+    kind = "windows" if isinstance(body.inventory, WindowsInventory) else "linux"
+    if kind != host.platform:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"This machine was added as {host.platform}; enroll it again to change that",
+        )
     host.agent_version = body.agent_version
     host.os_name = body.os_name
     host.os_version = body.os_version

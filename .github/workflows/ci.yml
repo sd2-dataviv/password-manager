@@ -116,6 +116,55 @@ jobs:
           name: pm-agent-deb
           path: dist/pm-agent_*_all.deb
 
+  agent-windows:
+    name: agent (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests on Windows, with the cryptography the MSI bundles
+        working-directory: agent
+        run: |
+          python -m pip install --quiet --require-hashes -r packaging/windows/requirements.txt
+          python -m pip install --quiet pytest
+          python -m pytest -q -p no:cacheprovider tests_windows
+      - name: Build the MSI
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+          $msi = agent/packaging/windows/build.ps1 -OutDir dist
+          "MSI=$msi" >> $env:GITHUB_ENV
+      - name: The MSI installs the service, locks down its folder, and uninstalls cleanly
+        run: |
+          $p = Start-Process msiexec -ArgumentList "/i `"$env:MSI`" /qn /l*v install.log" -Wait -PassThru
+          if ($p.ExitCode) { Get-Content install.log -Tail 80; throw "install failed: $($p.ExitCode)" }
+          $agent = "$env:ProgramFiles\pm-agent\pm-agent.cmd"
+          & $agent --version
+          $svc = Get-CimInstance Win32_Service -Filter "Name='pm-agent'"
+          if ($svc.StartMode -ne 'Auto' -or $svc.StartName -ne 'LocalSystem') { throw "service: $($svc | Out-String)" }
+          $sddl = (Get-Acl "$env:ProgramData\pm-agent").Sddl
+          if ($sddl -notmatch 'D:P' -or $sddl -match ';(BU|AU|WD|CO)\)') { throw "folder permissions: $sddl" }
+          & $agent status  # not enrolled yet
+          if ($LASTEXITCODE -ne 1) { throw "status exited with $LASTEXITCODE" }
+          Add-Content "$env:ProgramData\pm-agent\agent.conf" "never_touch = ops"
+          $p = Start-Process msiexec -ArgumentList "/x `"$env:MSI`" /qn" -Wait -PassThru
+          if ($p.ExitCode) { throw "uninstall failed: $($p.ExitCode)" }
+          if (Get-Service pm-agent -ErrorAction SilentlyContinue) { throw 'the service was left behind' }
+          if (Test-Path "$env:ProgramFiles\pm-agent") { throw 'the program folder was left behind' }
+          if (-not (Select-String -Quiet 'never_touch = ops' "$env:ProgramData\pm-agent\agent.conf")) {
+            throw 'agent.conf was not kept'
+          }
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pm-agent-msi
+          path: dist/pm-agent-*-x64.msi
+
   e2e:
     name: end-to-end (Ubuntu ${{ matrix.ubuntu }})
     runs-on: ubuntu-latest

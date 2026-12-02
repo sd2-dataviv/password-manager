@@ -1,0 +1,27 @@
+<!--
+  WinSW 2 configuration for the pm-agent Windows service. WinSW reads the XML file next to it with
+  the same name (pm-agent-service.exe). The service itself is created by the MSI (Product.wxs).
+-->
+<service>
+  <id>pm-agent</id>
+  <name>Password manager agent</name>
+  <description>Reports this machine's local accounts to the password manager.</description>
+  <executable>%BASE%\python\python.exe</executable>
+  <!-- -I: isolated mode; with python312._pth only the bundled folders are importable.
+       -B: no __pycache__ folders, which uninstalling would leave behind. -->
+  <arguments>-I -B -m pm_agent run</arguments>
+  <workingdirectory>%BASE%</workingdirectory>
+  <startmode>Automatic</startmode>
+  <!-- Restart after a crash. "Not enrolled", "removed from the app" and a bad agent.conf exit
+       with 0 instead, so the service stops until someone acts. -->
+  <onfailure action="restart" delay="10 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <stoptimeout>15 sec</stoptimeout>
+  <!-- Under the agent's own folder, which only SYSTEM and Administrators can read. -->
+  <logpath>%ProgramData%\pm-agent\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

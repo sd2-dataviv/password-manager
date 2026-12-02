@@ -1,10 +1,19 @@
-"""Request/response models for Linux machine management."""
+"""Request/response models for Ubuntu and Windows machine management."""
 
 import uuid
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    StrictBool,
+    StringConstraints,
+    Tag,
+    model_validator,
+)
 
 from .schemas import Iterations, Salt
 
@@ -150,6 +159,94 @@ class Inventory(BaseModel):
     drift: InventoryDrift | None = None
 
 
+# --- Windows machines (milestone W1: reported, shown read-only) ----------------------------
+
+# Names as Windows reports them: no control characters. Stricter rules apply to what the app may
+# create (milestone W2); a report only has to be safe to store and show.
+WindowsName = Annotated[str, StringConstraints(min_length=1, max_length=256, pattern=r"^[^\x00-\x1f\x7f]+$")]
+WindowsText = Annotated[str, StringConstraints(max_length=256, pattern=r"^[^\x00-\x1f\x7f]*$")]
+Sid = Annotated[str, StringConstraints(max_length=200, pattern=r"^(S-1-[0-9]+(-[0-9]+){0,15})?$")]
+
+
+class WindowsUser(BaseModel):
+    name: WindowsName
+    sid: Sid
+    # The last part of the SID; below 1000 for built-in accounts (Administrator 500, Guest 501...).
+    rid: Annotated[int, Field(ge=0, le=4_294_967_295)]
+    full_name: WindowsText = ""
+    description: WindowsText = ""
+    disabled: bool = False
+    locked_out: bool = False
+    # Member of Administrators.
+    admin: bool = False
+    # English names of built-in groups, local names of the others.
+    groups: Annotated[list[WindowsName], Field(max_length=256)] = []
+    # The first day the account no longer works; None if it never expires.
+    expires: date | None = None
+    password_never_expires: bool = False
+    password_required: bool = True
+    must_change_password: bool = False
+    password_last_set: datetime | None = None
+    last_logon: datetime | None = None
+    # Signed in with a Microsoft account (never changed by the app); None if unknown.
+    microsoft_account: bool | None = None
+    builtin: bool = False
+    managed: bool = False
+
+
+class WindowsGroup(BaseModel):
+    # English name for built-in groups (matched by SID), so the app reads the same on any language.
+    name: WindowsName
+    sid: Sid = ""
+    builtin: bool = False
+    members: Annotated[list[WindowsName], Field(max_length=2_000)] = []
+    managed: bool = False
+    # What this Windows calls a built-in group, when it differs (e.g. "Administratoren").
+    local_name: WindowsName | None = None
+
+
+class WindowsPolicy(BaseModel):
+    """The machine's local password policy (net accounts)."""
+
+    min_length: Annotated[int, Field(ge=0, le=256)] = 0
+    # None: passwords never expire.
+    max_age_days: Annotated[int, Field(ge=0, le=100_000)] | None = None
+    min_age_days: Annotated[int, Field(ge=0, le=100_000)] = 0
+    history: Annotated[int, Field(ge=0, le=1_024)] = 0
+
+
+class WindowsLimits(BaseModel):
+    """What the machine's agent.conf allows."""
+
+    groups: Annotated[list[WindowsName], Field(max_length=200)] = []
+    protected: Annotated[list[WindowsName], Field(max_length=500)] = []
+
+
+class WindowsInventory(BaseModel):
+    os: Literal["windows"]
+    # EditionID, e.g. "Professional" or "Core" (Home).
+    edition: Annotated[str, StringConstraints(max_length=64, pattern=r"^[^\x00-\x1f\x7f]*$")] = ""
+    # False on Home editions, which can't accept Remote Desktop connections.
+    remote_desktop: bool = True
+    users: Annotated[list[WindowsUser], Field(max_length=5_000)]
+    groups: Annotated[list[WindowsGroup], Field(max_length=500)] = []
+    policy: WindowsPolicy = WindowsPolicy()
+    limits: WindowsLimits | None = None
+
+
+def _inventory_kind(value: Any) -> str:
+    os_ = value.get("os") if isinstance(value, dict) else getattr(value, "os", None)
+    return "windows" if os_ == "windows" else "linux"
+
+
+# Ubuntu agents send no "os" (they predate Windows support); Windows agents send "os": "windows".
+AnyInventory = Annotated[
+    Annotated[Inventory, Tag("linux")] | Annotated[WindowsInventory, Tag("windows")],
+    Discriminator(_inventory_kind),
+]
+Platform = Literal["linux", "windows"]
+
+
 # How a machine is doing overall, for the machines list.
 SyncSummary = Literal["synced", "pending", "failed", "drift", "refused"]
 
@@ -158,6 +255,7 @@ class HostOut(BaseModel):
     id: uuid.UUID
     name: str
     hostname: str
+    platform: Platform
     os_name: str
     os_version: str
     agent_version: str
@@ -195,7 +293,7 @@ class ApplyResults(BaseModel):
 class HostReportOut(BaseModel):
     received_at: datetime
     applied_generation: int
-    inventory: Inventory
+    inventory: AnyInventory
     results: ApplyResults | None = None
 
 
@@ -235,6 +333,8 @@ class AgentEnrollRequest(BaseModel):
     os_name: ShortText
     os_version: ShortText
     agent_version: ShortText
+    # Agents before 0.5 don't send it: they are all Ubuntu.
+    platform: Platform = "linux"
 
 
 class AgentEnrollResponse(BaseModel):
@@ -250,7 +350,7 @@ class AgentReport(BaseModel):
     os_name: ShortText
     os_version: ShortText
     applied_generation: Annotated[int, Field(ge=0)]
-    inventory: Inventory
+    inventory: AnyInventory
     results: ApplyResults | None = None
 
 

@@ -1,0 +1,84 @@
+<!--
+  pm-agent for Windows (WiX v5). Built by build.ps1, which stages the files and passes:
+    -d Version=X.Y.Z   -bindpath payload=<staged program files>   -bindpath service=<WinSW folder>
+
+  Installs to C:\Program Files\pm-agent (bundled Python, the agent, pm-agent.cmd on the PATH) and
+  creates the pm-agent service (LocalSystem, automatic). It does nothing until the machine is
+  enrolled (`pm-agent enroll ...`, then `Start-Service pm-agent`).
+  C:\ProgramData\pm-agent holds agent.conf and the agent's state, SYSTEM and Administrators only;
+  uninstalling keeps it (delete the folder to forget the enrollment).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package
+    Name="pm-agent"
+    Manufacturer="Password manager"
+    Version="$(Version)"
+    UpgradeCode="973EEA4F-5AFA-4EB2-9381-98B19C58F98A"
+    Scope="perMachine"
+    Compressed="yes">
+    <SummaryInformation Description="Password manager agent for local Windows accounts" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of pm-agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Launch Condition="VersionNT64" Message="pm-agent needs 64-bit Windows 10 or 11." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="pm-agent" />
+    </StandardDirectory>
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATAFOLDER" Name="pm-agent" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="pm-agent">
+      <ComponentGroupRef Id="Program" />
+      <ComponentRef Id="Service" />
+      <ComponentRef Id="PathEntry" />
+      <ComponentRef Id="Settings" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="Program" Directory="INSTALLFOLDER">
+      <Files Include="!(bindpath.payload)\**" />
+    </ComponentGroup>
+
+    <Component Id="Service" Directory="INSTALLFOLDER">
+      <File Id="ServiceExe" Source="!(bindpath.service)\pm-agent-service.exe" KeyPath="yes" />
+      <File Id="ServiceXml" Source="!(bindpath.service)\pm-agent-service.xml" />
+      <ServiceInstall
+        Id="ServiceInstall"
+        Name="pm-agent"
+        DisplayName="Password manager agent"
+        Description="Reports this machine's local accounts to the password manager."
+        Type="ownProcess"
+        Start="auto"
+        Account="LocalSystem"
+        ErrorControl="normal">
+        <!-- Restart after a crash (WinSW also sets this from its XML when it starts). -->
+        <util:ServiceConfig
+          FirstFailureActionType="restart"
+          SecondFailureActionType="restart"
+          ThirdFailureActionType="restart"
+          RestartServiceDelayInSeconds="60"
+          ResetPeriodInDays="1" />
+      </ServiceInstall>
+      <!-- Stopped for upgrades and removal, started after install and upgrade. Before enrollment the
+           agent exits at once with 0 ("not enrolled") and the service stops: Wait="no" keeps that from
+           failing the install. -->
+      <ServiceControl Id="ServiceControl" Name="pm-agent" Start="install" Stop="both" Remove="uninstall" Wait="no" />
+    </Component>
+
+    <Component Id="PathEntry" Directory="INSTALLFOLDER" Guid="5B0F3E2C-7D7B-4F0E-9C55-3F1B2E7A9D41">
+      <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" />
+      <CreateFolder />
+    </Component>
+
+    <!-- The admin's local limits: kept on upgrade and uninstall, never overwritten. The folder's
+         permissions are set before anything is written to it, so no other user can plant files. -->
+    <Component Id="Settings" Directory="DATAFOLDER" Permanent="yes" NeverOverwrite="yes">
+      <File Id="AgentConf" Source="!(bindpath.service)\agent.conf" KeyPath="yes" />
+      <CreateFolder>
+        <PermissionEx Sddl="O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+      </CreateFolder>
+    </Component>
+  </Fragment>
+</Wix>

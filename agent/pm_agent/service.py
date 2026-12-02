@@ -39,6 +39,8 @@ class Agent:
         wall_clock: Callable[[], float] = time.time,
         applier_factory: Callable[..., Applier] = Applier,
         drift_check: Callable[..., dict] = drift.compute,
+        report_inventory: Callable[[dict], dict] | None = None,
+        parse: Callable[..., document.Document] = document.parse,
     ):
         self.config = config
         self.store = store
@@ -55,6 +57,9 @@ class Agent:
         self.wall_clock = wall_clock
         self.applier_factory = applier_factory
         self.drift_check = drift_check
+        # Windows: the whole inventory (with limits) for a saved state; None means Ubuntu's below.
+        self.report_inventory = report_inventory
+        self.parse = parse
         self.admin_key = keys.load_p256_public_key(identity.admin_public_key)
         self.agent_key = store.load_key()
         self._last_report_digest: str | None = None
@@ -85,7 +90,7 @@ class Agent:
             return self._retry_if_due(state)  # the document we already have (e.g. If-None-Match was dropped)
         try:
             document.verify_signature(self.admin_key, text, signature)
-            doc = document.parse(text, host_id=self.identity.host_id)
+            doc = self.parse(text, host_id=self.identity.host_id)
             if doc.generation != generation:
                 raise document.DocumentError("generation does not match the document")
             if doc.generation <= applied:
@@ -108,7 +113,7 @@ class Agent:
         # Re-verify: the file is ours, but checking costs nothing.
         try:
             document.verify_signature(self.admin_key, saved["document"], saved["signature"])
-            doc = document.parse(saved["document"], host_id=self.identity.host_id)
+            doc = self.parse(saved["document"], host_id=self.identity.host_id)
         except document.DocumentError as exc:
             state["retry_at"] = None
             return self._reject(state, saved["document"], saved.get("generation"), str(exc))
@@ -145,22 +150,7 @@ class Agent:
             self._retry_if_due(state)
 
         state = self.store.load_state()
-        managed = state.get("managed", {})
-        managed_groups = state.get("managed_groups", {})
-        inv = self.collect(extra_groups=self.config.allowed_groups)
-        for u in inv["users"]:
-            u["managed"] = u["name"] in managed and managed[u["name"]].get("uid") == u["uid"]
-        for g in inv.get("groups", []):
-            g["managed"] = g["name"] in managed_groups and managed_groups[g["name"]].get("gid") == g["gid"]
-        # What this machine's agent.conf allows, so the app only offers what can be applied.
-        installed = users.read_shells()
-        inv["limits"] = {
-            "groups": list(self.config.allowed_groups),
-            "shells": [s for s in self.config.allowed_shells if s in installed],
-            "protected": list(self.config.never_touch),
-        }
-        # Where the machine no longer matches what was applied (FR-15); the admin decides.
-        inv["drift"] = self.drift_check(managed, managed_groups, allowed_groups=self.config.allowed_groups)
+        inv = self.report_inventory(state) if self.report_inventory else self._linux_inventory(state)
         os_name, os_version = self.os_release()
         report = {
             "agent_version": __version__,
@@ -177,6 +167,25 @@ class Agent:
             self.client.request("POST", "/api/agent/report", report)
             self._last_report_digest, self._last_report_at = digest, now
             log.info("Reported %d local users", len(inv["users"]))
+
+    def _linux_inventory(self, state: dict) -> dict:
+        managed = state.get("managed", {})
+        managed_groups = state.get("managed_groups", {})
+        inv = self.collect(extra_groups=self.config.allowed_groups)
+        for u in inv["users"]:
+            u["managed"] = u["name"] in managed and managed[u["name"]].get("uid") == u["uid"]
+        for g in inv.get("groups", []):
+            g["managed"] = g["name"] in managed_groups and managed_groups[g["name"]].get("gid") == g["gid"]
+        # What this machine's agent.conf allows, so the app only offers what can be applied.
+        installed = users.read_shells()
+        inv["limits"] = {
+            "groups": list(self.config.allowed_groups),
+            "shells": [s for s in self.config.allowed_shells if s in installed],
+            "protected": list(self.config.never_touch),
+        }
+        # Where the machine no longer matches what was applied (FR-15); the admin decides.
+        inv["drift"] = self.drift_check(managed, managed_groups, allowed_groups=self.config.allowed_groups)
+        return inv
 
     def run_forever(self, stop: threading.Event) -> None:
         """Poll until `stop` is set. Unauthorized (machine removed) propagates to the caller."""

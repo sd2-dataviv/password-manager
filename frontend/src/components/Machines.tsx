@@ -8,6 +8,7 @@ import {
   openSigningKey,
   passphraseProtection,
   unlockWithPassphrase,
+  windowsOutOfSupport,
   type AdminSigningKey,
   type HostTrust,
 } from '../lib/fleet';
@@ -21,6 +22,7 @@ import { PasswordField } from './PasswordField';
 import { StrengthMeter } from './StrengthMeter';
 import { useToast } from './Toast';
 import type { SavePassword } from './UserDialog';
+import { WindowsMachinePage } from './WindowsMachinePage';
 
 const REFRESH_MS = 15_000;
 
@@ -150,7 +152,7 @@ export function Machines({
         <span className="empty-icon">
           <Icon name="server" />
         </span>
-        <h2>Manage your Ubuntu machines</h2>
+        <h2>Manage your Ubuntu and Windows machines</h2>
         <p>
           Create, lock and remove local users, and control their passwords and access, from here. A small agent on each
           machine applies the changes.
@@ -173,7 +175,27 @@ export function Machines({
   }
 
   const key = keyState.key;
+  // Only Ubuntu machines can be changed yet; Windows ones are shown read-only (milestone W1).
+  const ubuntuHosts = hosts?.filter((h) => h.platform !== 'windows') ?? [];
   const open = hosts?.find((h) => h.id === openId) ?? null;
+
+  if (open?.platform === 'windows') {
+    return (
+      <WindowsMachinePage
+        api={api}
+        host={open}
+        trust={trust.get(open.id)}
+        signingKey={key}
+        onBack={() => setOpenId(null)}
+        onChanged={refresh}
+        onRemoved={(h) => {
+          setOpenId(null);
+          setHosts((prev) => prev?.filter((x) => x.id !== h.id) ?? null);
+          notify(`“${h.name}” removed.`);
+        }}
+      />
+    );
+  }
 
   if (open) {
     return (
@@ -201,7 +223,7 @@ export function Machines({
           {passphrase ? 'Admins’ signing key' : 'Your signing key'}: <span className="mono">{key.fingerprint}</span>
         </p>
         <div className="actions">
-          {hosts && hosts.length > 1 && (
+          {ubuntuHosts.length > 1 && (
             <button type="button" className="btn btn-ghost" onClick={() => setBulk(true)}>
               <Icon name="plus" /> Add user to machines
             </button>
@@ -220,7 +242,10 @@ export function Machines({
             <Icon name="server" />
           </span>
           <h2>No machines yet</h2>
-          <p>Add an Ubuntu 22.04 or 24.04 machine to manage its local users from here.</p>
+          <p>
+            Add an Ubuntu 22.04 or 24.04 machine to manage its local users from here, or a Windows 10 or 11 machine to
+            see its local accounts.
+          </p>
           <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
             <Icon name="plus" /> Add machine
           </button>
@@ -237,7 +262,7 @@ export function Machines({
       {bulk && hosts && (
         <BulkUserDialog
           api={api}
-          hosts={hosts}
+          hosts={ubuntuHosts}
           trust={trust}
           signingKey={key}
           onSavePassword={onSavePassword}
@@ -273,6 +298,11 @@ function MachineRow({ host, trust, onOpen }: { host: HostInfo; trust: HostTrust 
       <div className="entry-badges machine-badges">
         {trust?.state === 'pending' && <span className="badge badge-warn">Needs confirmation</span>}
         {trust?.state === 'tampered' && <span className="badge badge-danger">Key changed</span>}
+        {windowsOutOfSupport(host) && (
+          <span className="badge badge-warn" title="Windows 10 no longer gets security updates">
+            Out of support
+          </span>
+        )}
         {host.applied_generation < host.desired_generation ? (
           <span className="badge badge-muted" title="Changes are waiting to be applied">
             Pending

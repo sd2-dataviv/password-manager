@@ -15,6 +15,7 @@ It uses **zero-knowledge** encryption. Every credential is encrypted in the brow
 - Change master password. This re-wraps the vault key and signs out other devices.
 - Dark mode, keyboard shortcut (`/` to search), responsive layout
 - **Ubuntu machine management** (in progress): enroll Ubuntu 22.04/24.04 machines; create, lock, unlock and delete their local users; set, rotate and store their passwords; manage their `sudo` rights, groups, SSH keys and expiry; adopt users that already exist; review changes made on a machine by hand; and add a user to many machines at once. See [Managing Ubuntu machines](#managing-ubuntu-machines).
+- **Windows machine management** (in progress): enroll Windows 10/11 machines and see their local accounts, groups and password policy. Creating accounts and setting passwords comes next. See [Windows machines](#windows-machines).
 
 ## Security design
 
@@ -56,12 +57,16 @@ backend/
   app/routers/              auth + encrypted vault CRUD
   migrations/               Alembic migrations
   tests/                    pytest suite (schema built through the migrations)
-agent/                      pm-agent, installed on each managed Ubuntu machine
+agent/                      pm-agent, installed on each managed Ubuntu or Windows machine
   pm_agent/                 enroll / run / status (Python stdlib + python3-cryptography)
+  pm_agent/windows/         Windows accounts (ctypes), folder permissions and DPAPI
   packaging/                launcher, hardened systemd unit, default agent.conf, .deb build
+  packaging/windows/        MSI build (bundled Python, WinSW service), default agent.conf
   install.sh                installs from a checkout without the .deb
   tests/  e2e/              unit tests (run in Ubuntu containers), real server + agent end-to-end
+  tests_windows/            Windows agent tests (run on Windows)
 docs/linux-user-management.md   requirements, design, threat model and milestones
+docs/windows-user-management.md the same for Windows machines
 docs/agent-operations.md        operator guide: install, configure, drift, upgrade, remove
 frontend/
   src/lib/crypto.ts         all client-side cryptography (Web Crypto API)
@@ -193,6 +198,22 @@ Agent checks:
 ```bash
 docker build -f agent/tests/Dockerfile --build-arg UBUNTU=24.04 -t pm-agent-test agent && docker run --rm pm-agent-test
 cd backend && PM_E2E=1 PM_E2E_UBUNTU=24.04 python -m pytest ../agent/e2e   # real server + agent from the .deb (own vault_e2e DB)
+```
+
+## Windows machines
+
+Windows 10 and 11 machines that aren't joined to a domain can be enrolled the same way. For now the app **shows** their local accounts (administrators, groups, disabled or locked out, password age, last sign-in, Microsoft accounts), their groups and their password policy; creating accounts and setting passwords is the next milestone. The design is in [docs/windows-user-management.md](docs/windows-user-management.md).
+
+1. Build the installer (`agent\packaging\windows\build.ps1`, needs Python 3.12 and the WiX v5 tool), or download `pm-agent-msi` from CI, and run it on the machine. It isn't signed yet, so SmartScreen may warn.
+2. In the app, **Add machine → Windows**, and run the `pm-agent enroll …` command in a new administrator PowerShell.
+3. Type the agent key fingerprint into the app, then `Start-Service pm-agent`.
+
+Settings are in `C:\ProgramData\pm-agent\agent.conf` (default `allowed_groups = Remote Desktop Users`). See the Windows section of the [operator guide](docs/agent-operations.md#windows-machines).
+
+Windows agent tests (on Windows, no administrator rights needed; they read the machine's accounts but change nothing):
+
+```powershell
+cd agent; python -m pytest tests_windows
 ```
 
 ## Configuration reference

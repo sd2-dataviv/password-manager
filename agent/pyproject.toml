@@ -1,7 +1,7 @@
 [project]
 name = "pm-agent"
-version = "0.4.0"
-description = "Password manager agent: manages local users on Ubuntu machines"
+version = "0.5.0"
+description = "Password manager agent: manages local users on Ubuntu and Windows machines"
 requires-python = ">=3.10"
 
 [tool.ruff]
@@ -15,6 +15,7 @@ ignore = ["S101", "S603", "S310", "B008", "N818"]
 [tool.ruff.lint.per-file-ignores]
 # S604: `shell=` is a login shell, not subprocess. S607: tests call system tools by name on purpose.
 "tests/*" = ["S105", "S106", "S108", "S604", "S607"]
+"tests_windows/*" = ["S105", "S106", "S108"]
 "e2e/*" = ["S105", "S106", "S108", "S604", "S607"]
 
 [tool.pytest.ini_options]

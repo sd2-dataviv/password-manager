@@ -423,3 +423,120 @@ def test_enrollment_is_rate_limited_per_ip(client, admin):
     finally:
         app.dependency_overrides.pop(get_settings, None)
     assert codes == [401, 401, 429]
+
+
+# --- Windows machines (milestone W1: reported, shown read-only) ----------------------------
+
+WINDOWS_INVENTORY = {
+    "os": "windows",
+    "edition": "Professional",
+    "remote_desktop": True,
+    "users": [
+        {
+            "name": "Administrator",
+            "sid": "S-1-5-21-1-2-3-500",
+            "rid": 500,
+            "disabled": True,
+            "admin": True,
+            "groups": ["Administrators"],
+            "builtin": True,
+        },
+        {
+            "name": "Priya Shah",
+            "sid": "S-1-5-21-1-2-3-1001",
+            "rid": 1001,
+            "full_name": "Priya Shah",
+            "admin": False,
+            "groups": ["Remote Desktop Users", "Users"],
+            "expires": "2027-03-01",
+            "password_last_set": "2026-11-30T09:00:00+00:00",
+            "microsoft_account": False,
+        },
+    ],
+    "groups": [
+        {"name": "Administrators", "sid": "S-1-5-32-544", "builtin": True, "members": ["Administrator"]},
+        {"name": "Users", "sid": "S-1-5-32-545", "builtin": True, "members": ["Priya Shah"], "local_name": "Benutzer"},
+    ],
+    "policy": {"min_length": 8, "max_age_days": None, "min_age_days": 0, "history": 0},
+    "limits": {"groups": ["Remote Desktop Users"], "protected": []},
+}
+
+
+def windows_report(agent, inventory=None):
+    body = {
+        "agent_version": "0.5.0",
+        "os_name": "Windows 11 Pro",
+        "os_version": "24H2 (build 26100.2033)",
+        "applied_generation": 0,
+        "inventory": inventory if inventory is not None else WINDOWS_INVENTORY,
+    }
+    return agent.client.post("/api/agent/report", json=body, headers=agent.headers)
+
+
+@pytest.fixture
+def windows(client, admin):
+    agent = Agent(client, admin)
+    resp = agent.enroll(
+        admin.enrollment_token("desk-01")["token"], hostname="DESK-01", os_name="Windows 11 Pro", platform="windows"
+    )
+    assert resp.status_code == 201, resp.text
+    return admin, agent
+
+
+def test_w1_windows_machine_enrolls_and_reports(client, windows):
+    admin, agent = windows
+    assert windows_report(agent).status_code == 204
+
+    [listed] = client.get("/api/hosts", headers=admin.headers).json()
+    assert listed["platform"] == "windows" and listed["user_count"] == 2
+    assert listed["sync"] == "synced"
+    detail = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()
+    inv = detail["report"]["inventory"]
+    assert inv["os"] == "windows" and inv["policy"]["min_length"] == 8
+    assert [u["name"] for u in inv["users"]] == ["Administrator", "Priya Shah"]
+    assert inv["users"][1]["expires"] == "2027-03-01"
+    assert inv["groups"][1]["local_name"] == "Benutzer"
+    events = client.get("/api/audit", params={"action": "host.enrolled"}, headers=admin.headers).json()
+    assert events[0]["details"]["platform"] == "windows"
+
+
+def test_w1_older_agents_are_ubuntu(client, enrolled):
+    admin, agent = enrolled
+    assert client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()["platform"] == "linux"
+
+
+def test_w1_unknown_platform_is_rejected(client, admin):
+    resp = Agent(client, admin).enroll(admin.enrollment_token()["token"], platform="macos")
+    assert resp.status_code == 422
+
+
+def test_w1_report_must_match_the_platform(client, enrolled, windows):
+    _, linux_agent = enrolled
+    _, windows_agent = windows
+    assert windows_report(linux_agent).status_code == 422
+    assert windows_agent.report().status_code == 422
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"users": [{**WINDOWS_INVENTORY["users"][0], "name": "bad\nname"}]},
+        {"users": [{**WINDOWS_INVENTORY["users"][0], "sid": "not-a-sid"}]},
+        {"policy": {"min_length": -1}},
+        {"os": "beos"},
+    ],
+    ids=["name-newline", "sid", "policy", "os"],
+)
+def test_w1_windows_report_is_validated(client, windows, change):
+    _, agent = windows
+    assert windows_report(agent, {**WINDOWS_INVENTORY, **change}).status_code == 422
+
+
+def test_w1_windows_machines_cannot_be_changed_yet(client, windows):
+    admin, agent = windows
+    host = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()
+    assert admin.trust(host).status_code == 200
+    body = {"generation": 1, "document": "{}", "signature": "A" * 86 + "=="}
+    resp = client.put(f"/api/hosts/{agent.host_id}/state", json=body, headers=admin.headers)
+    assert resp.status_code == 409
+    assert "Windows" in resp.json()["detail"]

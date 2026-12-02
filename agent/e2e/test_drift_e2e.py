@@ -27,7 +27,7 @@ def groups_of(machine, user: str) -> set[str]:
 def test_m4_drift_and_adoption_end_to_end(browser, machine, sshd):  # noqa: F811
     pub = enroll(browser, machine, version=3)
     sync = lambda: browser.api.get("/api/hosts").json()[0]["sync"]  # noqa: E731
-    assert machine("pm-agent --version").stdout.split() == ["pm-agent", "0.4.0"]
+    assert machine("pm-agent --version").stdout.split() == ["pm-agent", "0.5.0"]
     managed_key = machine("cat /root/test_key.pub").stdout.strip()
 
     pub.put("alice", password=pub.password("alice", PASSWORD, force_change=False), ssh_keys=[managed_key])
