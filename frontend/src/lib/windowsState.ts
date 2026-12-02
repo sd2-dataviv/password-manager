@@ -6,7 +6,15 @@
  * can't take a hash). Windows names are case-insensitive, so names are compared that way here.
  * Must match backend/app/fleet_schemas.py and agent/pm_agent/windows/document.py.
  */
-import { ApiError, type HostDetail, type HostInfo, type VaultApi, type WindowsInventory } from './api';
+import {
+  ApiError,
+  type DriftItem,
+  type HostDetail,
+  type HostInfo,
+  type VaultApi,
+  type WindowsInventory,
+  type WindowsUser,
+} from './api';
 import { checkHostTrust, signText, verifyText, windowsReport, type AdminSigningKey } from './fleet';
 import { StateTamperedError, stateMessage, type SyncState } from './hostState';
 import { sealHash, WINDOWS_PASSWORD_LABEL } from './seal';
@@ -30,7 +38,7 @@ export interface WinDocUser {
   admin: boolean;
   /** Allowed built-in groups by English name ("Remote Desktop Users"), and the app's own groups. */
   groups: string[];
-  /** Last day the account can sign in, YYYY-MM-DD; null for never. */
+  /** First day the account can no longer sign in, YYYY-MM-DD (as Windows and `chage -E` count); null for never. */
   expires: string | null;
   password_never_expires: boolean;
   password: WinDocPassword | null;
@@ -67,16 +75,22 @@ export interface WindowsDesiredState {
 
 /** The first agent that applies Windows documents. */
 export const WINDOWS_MANAGE_AGENT_VERSION = '0.6.0';
+/** The first that reports drift (W-14). */
+export const WINDOWS_DRIFT_AGENT_VERSION = '0.7.0';
 
-export function windowsAgentCanManage(version: string): boolean {
+function atLeast(version: string, min: string): boolean {
   const parts = (v: string) => v.split('.').map((n) => parseInt(n, 10) || 0);
-  const [a, b] = [parts(version), parts(WINDOWS_MANAGE_AGENT_VERSION)];
+  const [a, b] = [parts(version), parts(min)];
   for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== b[i]) return (a[i] ?? 0) > b[i];
   return true;
 }
 
-// Stricter than Windows: no character Windows treats specially, and no trailing ".".
-export const WIN_USERNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,18}[A-Za-z0-9_-])?$/;
+export const windowsAgentCanManage = (version: string) => atLeast(version, WINDOWS_MANAGE_AGENT_VERSION);
+export const windowsAgentHasDrift = (version: string) => atLeast(version, WINDOWS_DRIFT_AGENT_VERSION);
+
+// Stricter than Windows: no character Windows treats specially, no trailing "." or space. Inner
+// spaces are allowed ("Priya Shah"), so existing accounts can be adopted.
+export const WIN_USERNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,18}[A-Za-z0-9_-])?$/;
 export const WIN_APP_GROUP_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?$/;
 // eslint-disable-next-line no-control-regex
 export const WIN_TEXT_RE = /^[^\x00-\x1f\x7f]{0,256}$/;
@@ -266,7 +280,7 @@ export function windowsUsernameProblem(
 ): string | null {
   if (!name) return 'Enter an account name.';
   if (!WIN_USERNAME_RE.test(name)) {
-    return 'Use letters, digits, ".", "-" and "_" (up to 20), starting with a letter or digit and not ending with ".".';
+    return 'Use letters, digits, spaces, ".", "-" and "_" (up to 20), starting with a letter or digit and ending with a letter, digit, "-" or "_".';
   }
   if (WINDOWS_RESERVED_USERNAMES.has(name.toLowerCase())) return `${name} is a built-in Windows account.`;
   if (current.users.some((u) => same(u.name, name))) return `${name} is already managed on this machine.`;
@@ -328,6 +342,8 @@ export function windowsSyncState(name: string, desired: WindowsDesiredState, det
       ? results.users.find((r) => same(r.name, name) && r.status === 'failed')
       : undefined;
   if (failure) return { state: 'failed', error: failure.error || 'Failed' };
+  const drift = driftFor(report.inventory.drift?.users, name);
+  if (drift?.length) return { state: 'drift', items: drift };
   const local = report.inventory.users.find((u) => same(u.name, name));
   if (!local) return { state: 'missing' };
   if (!local.managed) return { state: 'unconfirmed' };
@@ -344,6 +360,8 @@ export function windowsGroupSyncState(name: string, desired: WindowsDesiredState
       ? results.groups?.find((r) => same(r.name, name) && r.status === 'failed')
       : undefined;
   if (failure) return { state: 'failed', error: failure.error || 'Failed' };
+  const drift = driftFor(report.inventory.drift?.groups, name);
+  if (drift?.length) return { state: 'drift', items: drift };
   const local = report.inventory.groups.find((g) => same(g.name, name));
   if (!local) return { state: 'missing' };
   if (!local.managed) return { state: 'unconfirmed' };
@@ -360,4 +378,82 @@ export function windowsDocumentError(desired: WindowsDesiredState, detail: HostD
 /** Make the machine match this account's settings again (re-creating it if it was deleted). */
 export function reapplyWindowsUser(user: WinDocUser, desired: WindowsDesiredState): WinDocUser {
   return { ...user, reapply: desired.generation + 1 };
+}
+
+// --- Milestone W3: drift (W-14) and adoption (W-13) -------------------------------------------
+
+/** Drift items reported under a name, which may differ from ours in case only. */
+function driftFor(byName: Record<string, DriftItem[]> | undefined, name: string): DriftItem[] | undefined {
+  if (!byName) return undefined;
+  const key = Object.keys(byName).find((k) => same(k, name));
+  return key === undefined ? undefined : byName[key];
+}
+
+/** Take the machine's values for the settings that drifted, then make the agent record them. */
+export function acceptWindowsDrift(user: WinDocUser, items: DriftItem[], desired: WindowsDesiredState): WinDocUser {
+  const next: WinDocUser = { ...user, reapply: desired.generation + 1 };
+  // eslint-disable-next-line no-control-regex
+  const text = (v: unknown) => (typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 256) : '');
+  for (const { field, actual } of items) {
+    if (field === 'full_name') next.full_name = text(actual);
+    else if (field === 'description') next.description = text(actual);
+    else if (field === 'disabled' && typeof actual === 'boolean') next.disabled = actual;
+    else if (field === 'admin' && typeof actual === 'boolean') next.admin = actual;
+    else if (field === 'password_never_expires' && typeof actual === 'boolean') next.password_never_expires = actual;
+    else if (field === 'expires') next.expires = typeof actual === 'string' ? actual : null;
+    else if (field === 'groups' && Array.isArray(actual)) {
+      next.groups = actual
+        .filter((g): g is string => typeof g === 'string' && !IMPLICIT_GROUPS.has(g.toLowerCase()))
+        .sort((a, b) => a.localeCompare(b));
+    }
+  }
+  // "Must change" can't stay pending once the password is set never to expire.
+  if (next.password_never_expires && next.password?.force_change) {
+    next.password = { ...next.password, force_change: false };
+  }
+  return next;
+}
+
+/** Why an existing account can't be adopted, or null. */
+export function windowsAdoptProblem(
+  local: WindowsUser,
+  desired: WindowsDesiredState,
+  inventory: WindowsInventory | null,
+): string | null {
+  if (local.managed || desired.users.some((u) => same(u.name, local.name))) return 'Already managed here.';
+  if (desired.deleted.some((d) => same(d.name, local.name))) return 'Being deleted.';
+  if (local.builtin || local.rid < 1000) return 'Built-in accounts can’t be managed.';
+  if (local.microsoft_account) return 'Signed in with a Microsoft account: its password is managed by Microsoft.';
+  if (local.microsoft_account === null) return 'Windows won’t say whether this is a Microsoft account.';
+  if (inventory?.limits?.protected.some((p) => same(p, local.name))) {
+    return 'Protected on this machine (never_touch in agent.conf, or the account that enrolled it).';
+  }
+  if (!WIN_USERNAME_RE.test(local.name) || WINDOWS_RESERVED_USERNAMES.has(local.name.toLowerCase())) {
+    return 'This account name can’t be managed (special characters).';
+  }
+  return null;
+}
+
+/** A document account describing an existing account as it is now, to adopt it. */
+export function userFromWindowsMachine(
+  local: WindowsUser,
+  desired: WindowsDesiredState,
+  inventory: WindowsInventory | null,
+): WinDocUser {
+  // eslint-disable-next-line no-control-regex
+  const text = (v: string) => v.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 256);
+  const manageable = windowsGroupOptions(desired, inventory).map((g) => g.toLowerCase());
+  return {
+    name: local.name,
+    full_name: text(local.full_name),
+    description: text(local.description),
+    adopted: true,
+    disabled: local.disabled,
+    admin: local.admin,
+    groups: local.groups.filter((g) => manageable.includes(g.toLowerCase())).sort((a, b) => a.localeCompare(b)),
+    expires: local.expires,
+    password_never_expires: local.password_never_expires,
+    password: null,
+    reapply: null,
+  };
 }

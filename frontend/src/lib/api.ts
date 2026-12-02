@@ -160,7 +160,14 @@ export type DriftField =
   | 'warn_days'
   | 'sudo'
   | 'groups'
-  | 'ssh_keys';
+  | 'ssh_keys'
+  // Windows (agent 0.7+)
+  | 'sid'
+  | 'full_name'
+  | 'description'
+  | 'disabled'
+  | 'password_never_expires'
+  | 'admin';
 
 /** One setting that no longer matches what the agent applied (FR-15). */
 export interface DriftItem {
@@ -247,6 +254,8 @@ export interface WindowsInventory {
   groups: WindowsGroup[];
   policy: { min_length: number; max_age_days: number | null; min_age_days: number; history: number };
   limits?: { groups: string[]; protected: string[] } | null;
+  /** Reported by agent 0.7+: only accounts and groups with drift are listed. */
+  drift?: InventoryDrift | null;
 }
 
 export interface HostStateRecord {

@@ -16,6 +16,12 @@ const LABELS: Record<DriftItem['field'], string> = {
   sudo: 'Administrator (sudo)',
   groups: 'Groups',
   ssh_keys: 'SSH keys (managed)',
+  sid: 'Security ID (SID)',
+  full_name: 'Full name',
+  description: 'Description',
+  disabled: 'Disabled',
+  password_never_expires: 'Password never expires',
+  admin: 'Administrator',
 };
 
 function keyLabel(line: string): string {
@@ -25,7 +31,9 @@ function keyLabel(line: string): string {
 
 /** A drifted value, readable. */
 export function driftValue(field: DriftItem['field'], value: unknown): string {
-  if (field === 'exists' || field === 'locked' || field === 'sudo') return value ? 'Yes' : 'No';
+  if (['exists', 'locked', 'sudo', 'disabled', 'password_never_expires', 'admin'].includes(field)) {
+    return value ? 'Yes' : 'No';
+  }
   if (field === 'expires') return value === '1970-01-01' ? 'Expired' : typeof value === 'string' ? value : 'Never';
   if (field === 'max_days') return typeof value === 'number' ? `${value} days` : 'Never';
   if (field === 'warn_days') return typeof value === 'number' ? `${value} days` : '7 days (default)';
@@ -61,7 +69,7 @@ function KeyChanges({ expected, actual }: { expected: unknown; actual: unknown }
 }
 
 interface DriftDialogProps {
-  kind: 'user' | 'group';
+  kind: 'user' | 'account' | 'group';
   name: string;
   host: HostInfo;
   items: DriftItem[];
@@ -87,7 +95,7 @@ export function DriftDialog({
   const [error, setError] = useState<string | null>(null);
   const gone = isGone(items);
   const replaced = onlyStopManaging(items);
-  const what = kind === 'user' ? 'user' : 'group';
+  const what = kind;
 
   async function run(label: string, action: () => Promise<void>) {
     setBusy(label);

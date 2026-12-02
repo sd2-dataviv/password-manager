@@ -24,7 +24,11 @@ import { useToast } from './Toast';
 import { vaultTitle, type SavePassword } from './UserDialog';
 
 export type WindowsUserDialogMode =
-  { kind: 'create' } | { kind: 'edit'; user: WinDocUser } | { kind: 'password'; user: WinDocUser };
+  | { kind: 'create' }
+  | { kind: 'edit'; user: WinDocUser }
+  | { kind: 'password'; user: WinDocUser }
+  /** Take over an existing account; `user` describes it as it is now (W-13). */
+  | { kind: 'adopt'; user: WinDocUser };
 
 interface WindowsUserDialogProps {
   mode: WindowsUserDialogMode;
@@ -79,7 +83,9 @@ export function WindowsUserDialog({
   const [defaultsApplied, setDefaultsApplied] = useState(mode.kind !== 'create');
   const [expires, setExpires] = useState(start.expires ?? '');
   const [neverExpires, setNeverExpires] = useState(start.password_never_expires);
-  const [passwordMode, setPasswordMode] = useState<'generate' | 'type'>('generate');
+  const [passwordMode, setPasswordMode] = useState<'keep' | 'generate' | 'type'>(
+    mode.kind === 'adopt' ? 'keep' : 'generate',
+  );
   const [generated, setGenerated] = useState(generate);
   const [typed, setTyped] = useState('');
   const [forceChange, setForceChange] = useState(!start.password_never_expires);
@@ -92,6 +98,8 @@ export function WindowsUserDialog({
   const [assignee, setAssignee] = useState('');
 
   const asksPassword = mode.kind !== 'edit';
+  // Adopting can keep the password the account already has.
+  const needsPassword = asksPassword && passwordMode !== 'keep';
   const showSettings = mode.kind !== 'password';
   const password = passwordMode === 'generate' ? generated : typed;
   const saveToVault = passwordMode === 'generate' || saveTyped;
@@ -148,20 +156,20 @@ export function WindowsUserDialog({
       }
       if (expires && !/^\d{4}-\d\d-\d\d$/.test(expires)) return setError('Enter the expiry date as YYYY-MM-DD.');
     }
-    if (asksPassword) {
+    if (needsPassword) {
       const problem =
         passwordMode === 'type'
           ? windowsPasswordProblem(password, username, minLength)
           : windowsPasswordProblem(password, username, 1);
       if (problem) return setError(problem);
     }
-    const mustChange = asksPassword && forceChange && !neverExpires;
+    const mustChange = needsPassword && forceChange && !neverExpires;
 
     setBusy(true);
     let undo: (() => Promise<void>) | null = null;
     try {
       let docPassword = base?.password ?? null;
-      if (asksPassword) {
+      if (needsPassword) {
         docPassword = await sealWindowsPassword(host, signingKey, username, password, mustChange);
         // Saved first: if publishing fails the save is undone, but a password that reached the
         // machine is never missing from the vault.
@@ -175,7 +183,7 @@ export function WindowsUserDialog({
         }
       }
       // A password still waiting for its first change can't also be set never to expire.
-      if (!asksPassword && docPassword?.force_change && neverExpires) {
+      if (!needsPassword && docPassword?.force_change && neverExpires) {
         docPassword = { ...docPassword, force_change: false };
       }
       await onSubmit({
@@ -189,7 +197,7 @@ export function WindowsUserDialog({
         password_never_expires: neverExpires,
         password: docPassword,
       });
-      if (assigner && asksPassword && (assignee || holder)) {
+      if (assigner && needsPassword && (assignee || holder)) {
         const ref = machineRef(host.id, username);
         const login = {
           title: vaultTitle(username, host),
@@ -215,11 +223,23 @@ export function WindowsUserDialog({
   }
 
   const title =
-    mode.kind === 'create' ? 'New account' : mode.kind === 'edit' ? `Edit ${start.name}` : `New password for ${name}`;
+    mode.kind === 'create'
+      ? 'New account'
+      : mode.kind === 'edit'
+        ? `Edit ${start.name}`
+        : mode.kind === 'adopt'
+          ? `Adopt ${start.name}`
+          : `New password for ${name}`;
 
   return (
     <Modal title={title} onClose={onClose} wide={showSettings}>
       <form className="form" onSubmit={submit}>
+        {mode.kind === 'adopt' && (
+          <p className="notice">
+            From now on the password manager manages {start.name} on {host.name}. Its current settings and groups are
+            filled in below; whatever you change here is applied. Its files and profile are not touched.
+          </p>
+        )}
         {mode.kind === 'create' && (
           <div className="field">
             <label htmlFor="win-user-name">Account name</label>
@@ -330,7 +350,7 @@ export function WindowsUserDialog({
                 {expires && expires <= today
                   ? 'The expiry date has passed: the account won’t be able to sign in.'
                   : expires
-                    ? `The account can’t sign in after ${expires}. Leave empty for never.`
+                    ? `The account can’t sign in from ${expires} on. Leave empty for never.`
                     : 'Leave empty for an account that never expires.'}
               </p>
               <label className="checkbox">
@@ -347,6 +367,17 @@ export function WindowsUserDialog({
         {asksPassword && (
           <div className="field">
             <div className="segmented" role="tablist" aria-label="Password">
+              {mode.kind === 'adopt' && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={passwordMode === 'keep'}
+                  className={passwordMode === 'keep' ? 'active' : ''}
+                  onClick={() => setPasswordMode('keep')}
+                >
+                  Keep current password
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
@@ -366,7 +397,9 @@ export function WindowsUserDialog({
                 Type my own
               </button>
             </div>
-            {passwordMode === 'generate' ? (
+            {passwordMode === 'keep' ? (
+              <p className="meta">The password stays as it is on the machine. You can set a new one later.</p>
+            ) : passwordMode === 'generate' ? (
               <div className="input-group">
                 <input aria-label="Generated password" className="mono" value={generated} readOnly spellCheck={false} />
                 <button
@@ -406,7 +439,7 @@ export function WindowsUserDialog({
                 <StrengthMeter password={typed} />
               </>
             )}
-            <p className="meta spaced-above">
+            <p className="meta spaced-above" hidden={passwordMode === 'keep'}>
               {passwordMode === 'generate'
                 ? `Saved in your vault as “${vaultTitle(name.trim() || 'account', host)}”.`
                 : 'It is encrypted so that only this machine can read it.'}
@@ -415,7 +448,7 @@ export function WindowsUserDialog({
           </div>
         )}
 
-        {asksPassword && (
+        {needsPassword && (
           <label className="checkbox">
             <input
               type="checkbox"
@@ -429,13 +462,13 @@ export function WindowsUserDialog({
             </span>
           </label>
         )}
-        {asksPassword && passwordMode === 'type' && (
+        {needsPassword && passwordMode === 'type' && (
           <label className="checkbox">
             <input type="checkbox" checked={saveTyped} onChange={(e) => setSaveTyped(e.target.checked)} />
             <span>Save it in my vault as “{vaultTitle(name.trim() || 'account', host)}”</span>
           </label>
         )}
-        {asksPassword && assigner && people.length > 0 && (
+        {needsPassword && assigner && people.length > 0 && (
           <div className="field">
             <label htmlFor="win-user-assignee">Give this password to</label>
             <select id="win-user-assignee" value={assignee} onChange={(e) => setAssignee(e.target.value)}>
@@ -468,9 +501,11 @@ export function WindowsUserDialog({
               ? 'Saving…'
               : mode.kind === 'create'
                 ? 'Create account'
-                : mode.kind === 'edit'
-                  ? 'Save'
-                  : 'Set password'}
+                : mode.kind === 'adopt'
+                  ? 'Adopt account'
+                  : mode.kind === 'edit'
+                    ? 'Save'
+                    : 'Set password'}
           </button>
         </footer>
       </form>

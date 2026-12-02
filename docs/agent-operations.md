@@ -146,7 +146,7 @@ Before relying on a new version, on one real Ubuntu machine:
 
 ## Windows machines
 
-Windows 10 and 11 machines that aren't joined to a domain can be added too ([windows-user-management.md](windows-user-management.md)). The app creates, changes, disables and deletes local accounts on them, sets their passwords and manages local groups (agent 0.6.0 or later). Accounts that were already on the machine are shown but not changed.
+Windows 10 and 11 machines that aren't joined to a domain can be added too ([windows-user-management.md](windows-user-management.md)). The app creates, changes, disables and deletes local accounts on them, sets their passwords and manages local groups (agent 0.6.0 or later), adopts accounts that were already there, and shows when someone changed a managed account by hand (agent 0.7.0 or later). Other accounts are shown but not changed.
 
 ### Install
 
@@ -158,7 +158,7 @@ Windows 10 and 11 machines that aren't joined to a domain can be added too ([win
    powershell -ExecutionPolicy Bypass -File agent\packaging\windows\build.ps1   # writes agent\dist\pm-agent-<version>-x64.msi
    ```
 
-2. Copy `pm-agent-<version>-x64.msi` to the machine and run it (or `msiexec /i pm-agent-0.6.0-x64.msi /qn` in an administrator PowerShell). The installer isn't signed yet, so Windows SmartScreen may warn about an unknown publisher: choose **More info → Run anyway**.
+2. Copy `pm-agent-<version>-x64.msi` to the machine and run it (or `msiexec /i pm-agent-0.7.0-x64.msi /qn` in an administrator PowerShell). The installer isn't signed yet, so Windows SmartScreen may warn about an unknown publisher: choose **More info → Run anyway**.
 3. In the app, open **Machines → Add machine**, choose **Windows**, and run the `pm-agent enroll …` command it shows in a **new administrator PowerShell** (a new one, so it sees the updated `PATH`).
 4. Type the **agent key fingerprint** the command printed into the app.
 5. Start the agent: `Start-Service pm-agent`. It starts by itself after every reboot.
@@ -191,7 +191,10 @@ Whatever the app asks, the agent never changes built-in accounts, Microsoft acco
 
 - **New account**: the password is generated in your browser (or typed), saved in your vault, and sent encrypted so that only this machine's agent can read it. The account is put in *Users* and, by default, *Remote Desktop Users*. If the machine's password policy refuses the password, the account shows *Failed* with the reason, and exists with a password nobody knows until you set a new one.
 - **Disable** keeps the account and its files but nobody can sign in. **Delete** keeps `C:\Users\<name>` unless you tick *Also delete its profile*; if the account is signed in, the deletion waits unless you tick *sign it out first*.
+- **Changed on machine** (agent 0.7.0+): someone changed the account's settings, groups or administrator rights by hand, or deleted it. **Review** shows what changed; choose **Re-apply the app's settings**, **Keep the machine's values**, or, for an account deleted and re-created by hand, **Stop managing**. Nothing is overwritten until you choose. Password changes are never drift.
 - **Not confirmed** means the machine has an account with that name but it isn't the one the app created (it was deleted and re-created by hand): the app leaves it alone. **Not on machine** means it was deleted by hand; **Create again** re-creates it.
+- **Adopt** (under *Other accounts*) makes the app manage an account that was already there. Its settings and groups are filled in as they are; its password is kept unless you set one. Built-in accounts, Microsoft accounts and protected accounts can't be adopted.
+- **Add account to Windows machines** (on the Machines page, with two or more Windows machines) creates or updates one account on each chosen machine, with a different generated password for each, saved in your vault as `account@machine`.
 
 ### Day to day
 
@@ -224,6 +227,7 @@ Run the new MSI. The service is stopped, upgraded and started again; `agent.conf
 | *Failed: the password doesn't meet this machine's password policy* | `net accounts` shows the minimum length; Windows also requires three of upper case, lower case, digits and symbols, and no part of the account name. Set a new password. |
 | *Failed: … is the only enabled administrator account here* | Make another account an administrator first. |
 | *Failed: … is signed in* | Delete again with *sign it out first*, or wait until they sign out. |
+| **Adopt** is greyed out | Hover over it for the reason: built-in, Microsoft account, protected (`never_touch` or the enrolling account), or a name with characters the app can't use. |
 
 ### Acceptance checklist (W1)
 
@@ -244,3 +248,13 @@ Run the new MSI. The service is stopped, upgraded and started again; `agent.conf
 6. **New group** `w2-share`, add `test-w2` to it: `net localgroup w2-share` lists it. Delete the group: it is removed from the machine.
 7. Sign in as `test-w2` and **Delete** without *sign out*: it fails with *signed in*. Delete again with *sign it out first* and *delete its profile*: the session ends, the account and `C:\Users\test-w2` are gone.
 8. The machine's *Recent activity* and the audit log list every change in Windows terms (*made an administrator*, *disabled*, *added to w2-share*, deletions with their options), and never a password.
+
+### Acceptance checklist (W3)
+
+1. Install `pm-agent-0.7.0-x64.msi` over 0.6.0. `pm-agent --version` shows 0.7.0.
+2. Create `test-w3` from the app. Then by hand: `net localgroup Administrators test-w3 /add` and `net user test-w3 /fullname:"Someone else"`. Within a minute the account shows *Changed on machine* and the machine *Drift*. **Review** lists *Administrator* and *Full name*.
+3. **Re-apply the app's settings**: `net user test-w3` shows the app's full name again and it is no longer an administrator. Repeat the hand change and choose **Keep the machine's values**: the app now shows it as an administrator with the new full name, and the drift is gone.
+4. Change its password by hand (`net user test-w3 *`): no drift.
+5. Delete it by hand (`net user test-w3 /delete`): *Changed on machine*, **Review** offers **Re-create account**, which creates it again with a new password. Then delete it by hand and `net user test-w3 P@ssw0rd-123 /add`: **Review** offers only **Stop managing**, and the new account is left alone.
+6. Create an account by hand (`net user "W3 Adopt" P@ssw0rd-123 /add`). It appears under *Other accounts* with **Adopt**; your own account and *Administrator* can't be adopted. Adopt it keeping its password: it moves to *Accounts managed here*, and the password still works.
+7. With two Windows machines enrolled, **Add account to Windows machines**: each gets the account and its own password in the vault.

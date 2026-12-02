@@ -1,16 +1,29 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ApiError, type AuditEvent, type HostDetail, type HostInfo, type VaultApi, type WindowsUser } from '../lib/api';
+import {
+  ApiError,
+  type AuditEvent,
+  type DriftItem,
+  type HostDetail,
+  type HostInfo,
+  type VaultApi,
+  type WindowsUser,
+} from '../lib/api';
 import { machineRef } from '../lib/assign';
 import { startCommand, windowsOutOfSupport, windowsReport, type AdminSigningKey, type HostTrust } from '../lib/fleet';
 import { formatDate, formatDateTime, formatRelative } from '../lib/format';
 import type { SyncState } from '../lib/hostState';
 import {
+  acceptWindowsDrift,
   loadWindowsState,
   nextWindowsState,
   publishWindowsState,
   reapplyWindowsUser,
+  userFromWindowsMachine,
+  WINDOWS_DRIFT_AGENT_VERSION,
   WINDOWS_MANAGE_AGENT_VERSION,
+  windowsAdoptProblem,
   windowsAgentCanManage,
+  windowsAgentHasDrift,
   windowsDocumentError,
   windowsGroupNameProblem,
   windowsGroupSyncState,
@@ -22,6 +35,7 @@ import {
 } from '../lib/windowsState';
 import { useAssigner } from './AssignContext';
 import { ConfirmFingerprint } from './ConfirmFingerprint';
+import { DriftDialog } from './DriftDialog';
 import { DeleteGroupDialog } from './GroupDialog';
 import { Icon } from './Icon';
 import { RecentActivity, RemoveMachine } from './MachineParts';
@@ -51,7 +65,8 @@ type Dialog =
   | WindowsUserDialogMode
   | { kind: 'delete'; user: WinDocUser }
   | { kind: 'createGroup' }
-  | { kind: 'deleteGroup'; group: WinDocGroup };
+  | { kind: 'deleteGroup'; group: WinDocGroup }
+  | { kind: 'drift'; target: 'account' | 'group'; name: string; items: DriftItem[] };
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
@@ -115,6 +130,8 @@ export function WindowsMachinePage({
   }, [pending, load]);
 
   const canAgent = windowsAgentCanManage(host.agent_version);
+  // Agent 0.6 applies changes but doesn't report changes made on the machine by hand (0.7 does).
+  const driftAgent = windowsAgentHasDrift(host.agent_version);
   const canManage =
     trust?.state === 'verified' && desired !== null && detail !== null && !stateError && canAgent && !!report;
 
@@ -256,6 +273,12 @@ export function WindowsMachinePage({
             accounts from here.
           </p>
         )}
+        {canAgent && !driftAgent && report && (
+          <p className="meta spaced-below">
+            Agent {host.agent_version} can’t report changes made on the machine by hand. Upgrade it to{' '}
+            {WINDOWS_DRIFT_AGENT_VERSION} for that.
+          </p>
+        )}
         {pending && !refused && (
           <p className="notice">
             <span className="spinner" aria-hidden="true" />
@@ -306,6 +329,7 @@ export function WindowsMachinePage({
                     onPassword={() => setDialog({ kind: 'password', user: u })}
                     onDisable={() => setDisabled(u, !u.disabled)}
                     onReapply={() => reapply(u)}
+                    onReview={(items) => setDialog({ kind: 'drift', target: 'account', name: u.name, items })}
                     onDelete={() => setDialog({ kind: 'delete', user: u })}
                   />
                 ))}
@@ -386,6 +410,18 @@ export function WindowsMachinePage({
                         <td>{onMachine?.members.join(', ') || '—'}</td>
                         <td>
                           <div className="row-actions">
+                            {sync.state === 'drift' && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={!canManage}
+                                onClick={() =>
+                                  setDialog({ kind: 'drift', target: 'group', name: g.name, items: sync.items })
+                                }
+                              >
+                                Review
+                              </button>
+                            )}
                             {sync.state === 'missing' && (
                               <button
                                 type="button"
@@ -445,10 +481,26 @@ export function WindowsMachinePage({
         <section className="card spaced-below">
           <h3>Other accounts on this machine</h3>
           <p className="meta spaced-below">
-            Created outside the password manager, so they are shown but not changed. Reported{' '}
+            Created outside the password manager. They aren’t changed unless you adopt them. Reported{' '}
             {formatRelative(report.received_at)}.
           </p>
-          <AccountsTable users={others} today={today} />
+          <AccountsTable
+            users={others}
+            today={today}
+            adopt={
+              desired
+                ? {
+                    disabledReason: !canManage
+                      ? canAgent
+                        ? 'Confirm the machine first'
+                        : `Needs agent ${WINDOWS_MANAGE_AGENT_VERSION} or later`
+                      : null,
+                    problem: (u) => windowsAdoptProblem(u, desired, inventory),
+                    onAdopt: (u) => setDialog({ kind: 'adopt', user: userFromWindowsMachine(u, desired, inventory) }),
+                  }
+                : undefined
+            }
+          />
         </section>
       )}
 
@@ -549,23 +601,66 @@ export function WindowsMachinePage({
 
       <RemoveMachine api={api} host={host} keeps="Accounts already on it stay" onRemoved={onRemoved} />
 
-      {dialog && desired && (dialog.kind === 'create' || dialog.kind === 'edit' || dialog.kind === 'password') && (
-        <WindowsUserDialog
-          mode={dialog}
+      {dialog &&
+        desired &&
+        (dialog.kind === 'create' ||
+          dialog.kind === 'edit' ||
+          dialog.kind === 'password' ||
+          dialog.kind === 'adopt') && (
+          <WindowsUserDialog
+            mode={dialog}
+            host={host}
+            signingKey={signingKey}
+            desired={desired}
+            inventory={inventory}
+            onSavePassword={onSavePassword}
+            onSubmit={async (user) => {
+              await publish({
+                kind: 'put',
+                user,
+                was: dialog.kind === 'create' || dialog.kind === 'adopt' ? undefined : dialog.user.name,
+              });
+              notify(
+                dialog.kind === 'create'
+                  ? `${user.name} will be created on ${host.name}.`
+                  : dialog.kind === 'adopt'
+                    ? `${user.name} will be managed from here from now on.`
+                    : dialog.kind === 'password'
+                      ? `New password for ${user.name} saved and sent to ${host.name}.`
+                      : `Changes to ${user.name} sent to ${host.name}.`,
+              );
+            }}
+            onClose={() => setDialog(null)}
+          />
+        )}
+      {dialog?.kind === 'drift' && desired && (
+        <DriftDialog
+          kind={dialog.target}
+          name={dialog.name}
           host={host}
-          signingKey={signingKey}
-          desired={desired}
-          inventory={inventory}
-          onSavePassword={onSavePassword}
-          onSubmit={async (user) => {
-            await publish({ kind: 'put', user, was: dialog.kind === 'create' ? undefined : dialog.user.name });
-            notify(
-              dialog.kind === 'create'
-                ? `${user.name} will be created on ${host.name}.`
-                : dialog.kind === 'password'
-                  ? `New password for ${user.name} saved and sent to ${host.name}.`
-                  : `Changes to ${user.name} sent to ${host.name}.`,
+          items={dialog.items}
+          onReapply={async () => {
+            if (dialog.target === 'account') {
+              const user = desired.users.find((u) => same(u.name, dialog.name));
+              if (user) await publish({ kind: 'put', user: reapplyWindowsUser(user, desired) });
+            } else {
+              const group = desired.groups.find((g) => same(g.name, dialog.name));
+              if (group) await publish({ kind: 'putGroup', group: { ...group, reapply: desired.generation + 1 } });
+            }
+            notify(`${dialog.name} will be changed back on ${host.name}.`);
+          }}
+          onAccept={async () => {
+            const user = desired.users.find((u) => same(u.name, dialog.name));
+            if (user) await publish({ kind: 'put', user: acceptWindowsDrift(user, dialog.items, desired) });
+            notify(`The app now has ${host.name}’s settings for ${dialog.name}.`);
+          }}
+          onStopManaging={async () => {
+            await publish(
+              dialog.target === 'account'
+                ? { kind: 'delete', name: dialog.name, removeProfile: false, signOut: false }
+                : { kind: 'deleteGroup', name: dialog.name },
             );
+            notify(`${dialog.name} is no longer managed on ${host.name}.`);
           }}
           onClose={() => setDialog(null)}
         />
@@ -632,6 +727,12 @@ function SyncBadge({ sync }: { sync: SyncState }) {
           Not confirmed
         </span>
       );
+    case 'drift':
+      return (
+        <span className="badge badge-warn" title="Changed on the machine by hand: review to decide what to keep">
+          Changed on machine
+        </span>
+      );
     case 'missing':
       return (
         <span className="badge badge-warn" title="The machine doesn't report this account">
@@ -654,6 +755,7 @@ interface ManagedRowProps {
   onPassword: () => void;
   onDisable: () => void;
   onReapply: () => void;
+  onReview: (items: DriftItem[]) => void;
   onDelete: () => void;
 }
 
@@ -668,6 +770,7 @@ function ManagedRow({
   onPassword,
   onDisable,
   onReapply,
+  onReview,
   onDelete,
 }: ManagedRowProps) {
   // What the machine should have; memberships added there by hand are shown too, as they're kept.
@@ -676,7 +779,8 @@ function ManagedRow({
       (g) => g !== 'Administrators' && g !== 'Users' && !user.groups.some((x) => x.toLowerCase() === g.toLowerCase()),
     ) ?? [];
   const groups = [...user.groups, ...extra];
-  const expired = user.expires !== null && user.expires < today;
+  // Like Ubuntu's chage -E: the account no longer works from that day on.
+  const expired = user.expires !== null && user.expires <= today;
   return (
     <tr>
       <td>
@@ -722,6 +826,16 @@ function ManagedRow({
       </td>
       <td>
         <div className="row-actions">
+          {sync.state === 'drift' && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onReview(sync.items)}
+              disabled={disabled}
+            >
+              Review
+            </button>
+          )}
           {sync.state === 'missing' && (
             <button
               type="button"
@@ -775,7 +889,14 @@ function passwordSummary(user: WindowsUser): string {
   return parts.join(', ') || '—';
 }
 
-function AccountsTable({ users, today }: { users: WindowsUser[]; today: string }) {
+interface AdoptAction {
+  /** Why no account can be adopted right now, or null. */
+  disabledReason: string | null;
+  problem: (user: WindowsUser) => string | null;
+  onAdopt: (user: WindowsUser) => void;
+}
+
+function AccountsTable({ users, today, adopt }: { users: WindowsUser[]; today: string; adopt?: AdoptAction }) {
   if (users.length === 0) return <p className="meta">None.</p>;
   return (
     <div className="table-wrap">
@@ -788,6 +909,11 @@ function AccountsTable({ users, today }: { users: WindowsUser[]; today: string }
             <th>Password</th>
             <th>Last sign-in</th>
             <th>Expires</th>
+            {adopt && (
+              <th>
+                <span className="sr-only">Actions</span>
+              </th>
+            )}
           </tr>
         </thead>
         <tbody>
@@ -822,6 +948,21 @@ function AccountsTable({ users, today }: { users: WindowsUser[]; today: string }
                   )}
                 </td>
                 <td>{u.expires ? formatDate(u.expires) : 'Never'}</td>
+                {adopt && (
+                  <td>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => adopt.onAdopt(u)}
+                        disabled={Boolean(adopt.disabledReason || adopt.problem(u))}
+                        title={adopt.disabledReason ?? adopt.problem(u) ?? 'Manage this account from the app'}
+                      >
+                        Adopt
+                      </button>
+                    </div>
+                  </td>
+                )}
               </tr>
             );
           })}

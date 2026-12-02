@@ -222,6 +222,28 @@ class WindowsLimits(BaseModel):
     protected: Annotated[list[WindowsName], Field(max_length=500)] = []
 
 
+WindowsDriftField = Literal[
+    "exists", "sid", "full_name", "description", "disabled", "password_never_expires", "admin", "expires", "groups"
+]
+
+
+class WindowsDriftItem(BaseModel):
+    """One setting of a managed account or group that no longer matches what was applied (W-14)."""
+
+    field: WindowsDriftField
+    expected: Any = None
+    actual: Any = None
+
+
+class WindowsInventoryDrift(BaseModel):
+    users: Annotated[
+        dict[WindowsName, Annotated[list[WindowsDriftItem], Field(max_length=20)]], Field(max_length=2_000)
+    ] = {}
+    groups: Annotated[
+        dict[WindowsName, Annotated[list[WindowsDriftItem], Field(max_length=5)]], Field(max_length=500)
+    ] = {}
+
+
 class WindowsInventory(BaseModel):
     os: Literal["windows"]
     # EditionID, e.g. "Professional" or "Core" (Home).
@@ -232,6 +254,8 @@ class WindowsInventory(BaseModel):
     groups: Annotated[list[WindowsGroup], Field(max_length=500)] = []
     policy: WindowsPolicy = WindowsPolicy()
     limits: WindowsLimits | None = None
+    # Reported by agent 0.7+: only accounts and groups with drift are listed.
+    drift: WindowsInventoryDrift | None = None
 
 
 def _inventory_kind(value: Any) -> str:
@@ -482,7 +506,8 @@ class DesiredState(_Strict):
 # --- Windows desired state (milestone W2, docs/windows-user-management.md 3.2) ---------------
 # Must match agent/pm_agent/windows/document.py. Windows names are case-insensitive.
 
-WindowsUsername = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,18}[A-Za-z0-9_-])?$")]
+# Inner spaces allowed ("Priya Shah"), so existing accounts can be adopted (W-13).
+WindowsUsername = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,18}[A-Za-z0-9_-])?$")]
 # Groups an account may be in: built-in ones by English name ("Remote Desktop Users"), or the app's.
 WindowsGroupRef = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,62}[A-Za-z0-9_-])?$")]
 # Groups the app creates: no spaces.

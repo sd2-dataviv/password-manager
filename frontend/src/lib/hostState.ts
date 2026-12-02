@@ -377,7 +377,9 @@ export function acceptDrift(user: DocUser, items: DriftItem[], desired: DesiredS
 }
 
 /** Drift that can only be resolved by no longer managing the user or group. */
-export const onlyStopManaging = (items: DriftItem[]) => items.some((i) => i.field === 'uid' || i.field === 'gid');
+/** The user or group was deleted and re-created by hand (a new UID or GID, or on Windows a new SID). */
+export const onlyStopManaging = (items: DriftItem[]) =>
+  items.some((i) => i.field === 'uid' || i.field === 'gid' || i.field === 'sid');
 export const isGone = (items: DriftItem[]) => items.some((i) => i.field === 'exists');
 
 /** Why an existing machine user can't be adopted, or null. */

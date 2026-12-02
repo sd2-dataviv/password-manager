@@ -12,7 +12,7 @@ import getpass
 from .. import seal
 from ..config import Config
 from ..storage import Store
-from . import document, inventory
+from . import document, drift, inventory
 
 OWNER_KEY = "owner"
 
@@ -72,7 +72,12 @@ def agent_options(config: Config, store: Store) -> dict:
 
     def report(state: dict) -> dict:
         inv = inventory.collect(allowed_groups=config.allowed_groups, protected=protected_names(config, state))
-        return mark_managed(inv, state)
+        mark_managed(inv, state)
+        # Where managed accounts and groups no longer match what was applied (W-14); the admin decides.
+        inv["drift"] = drift.compute(
+            state.get("managed", {}), state.get("managed_groups", {}), inv, allowed_groups=config.allowed_groups
+        )
+        return inv
 
     return {
         "os_release": inventory.os_release,

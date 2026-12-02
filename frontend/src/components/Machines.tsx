@@ -16,6 +16,7 @@ import { formatRelative } from '../lib/format';
 import { MIN_MASTER_PASSWORD_LENGTH } from '../lib/session';
 import { AddMachineDialog } from './AddMachineDialog';
 import { BulkUserDialog } from './BulkUserDialog';
+import { WindowsBulkDialog } from './WindowsBulkDialog';
 import { Icon } from './Icon';
 import { MachinePage } from './MachinePage';
 import { PasswordField } from './PasswordField';
@@ -67,7 +68,7 @@ export function Machines({
   const [hosts, setHosts] = useState<HostInfo[] | null>(null);
   const [trust, setTrust] = useState<Map<string, HostTrust>>(new Map());
   const [adding, setAdding] = useState(false);
-  const [bulk, setBulk] = useState(false);
+  const [bulk, setBulk] = useState<'ubuntu' | 'windows' | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -175,8 +176,9 @@ export function Machines({
   }
 
   const key = keyState.key;
-  // Changes to several machines at once are for Ubuntu machines; Windows ones are managed one at a time.
+  // A bulk action targets machines of one operating system (W-17).
   const ubuntuHosts = hosts?.filter((h) => h.platform !== 'windows') ?? [];
+  const windowsHosts = hosts?.filter((h) => h.platform === 'windows') ?? [];
   const open = hosts?.find((h) => h.id === openId) ?? null;
 
   if (open?.platform === 'windows') {
@@ -225,8 +227,13 @@ export function Machines({
         </p>
         <div className="actions">
           {ubuntuHosts.length > 1 && (
-            <button type="button" className="btn btn-ghost" onClick={() => setBulk(true)}>
-              <Icon name="plus" /> Add user to machines
+            <button type="button" className="btn btn-ghost" onClick={() => setBulk('ubuntu')}>
+              <Icon name="plus" /> {windowsHosts.length ? 'Add user to Ubuntu machines' : 'Add user to machines'}
+            </button>
+          )}
+          {windowsHosts.length > 1 && (
+            <button type="button" className="btn btn-ghost" onClick={() => setBulk('windows')}>
+              <Icon name="plus" /> Add account to Windows machines
             </button>
           )}
           <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
@@ -244,8 +251,7 @@ export function Machines({
           </span>
           <h2>No machines yet</h2>
           <p>
-            Add an Ubuntu 22.04 or 24.04 machine to manage its local users from here, or a Windows 10 or 11 machine to
-            see its local accounts.
+            Add an Ubuntu 22.04 or 24.04 machine, or a Windows 10 or 11 machine, to manage its local users from here.
           </p>
           <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
             <Icon name="plus" /> Add machine
@@ -260,7 +266,7 @@ export function Machines({
       )}
 
       {adding && <AddMachineDialog api={api} signingKey={key} onClose={() => setAdding(false)} onChanged={refresh} />}
-      {bulk && hosts && (
+      {bulk === 'ubuntu' && hosts && (
         <BulkUserDialog
           api={api}
           hosts={ubuntuHosts}
@@ -268,7 +274,18 @@ export function Machines({
           signingKey={key}
           onSavePassword={onSavePassword}
           onDone={refresh}
-          onClose={() => setBulk(false)}
+          onClose={() => setBulk(null)}
+        />
+      )}
+      {bulk === 'windows' && hosts && (
+        <WindowsBulkDialog
+          api={api}
+          hosts={windowsHosts}
+          trust={trust}
+          signingKey={key}
+          onSavePassword={onSavePassword}
+          onDone={refresh}
+          onClose={() => setBulk(null)}
         />
       )}
     </>

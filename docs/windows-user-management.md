@@ -257,7 +257,7 @@ Remote Desktop needs Windows Pro, Enterprise or Education. On Home, *Remote Desk
 | --- | --- | --- |
 | **W1: Agent & visibility** | Windows agent and service, `.msi` (unsigned until W-Q1 is settled), enrollment, `hosts.platform`, reports of accounts, groups and password policy, Windows machines on the Machines page (read-only) | W-1–W-3, W-16, W-18 |
 | **W2: Accounts & passwords** | The Windows document family; create, disable, enable, delete (profile and sign-out options); passwords sealed to the machine; force change, never expires; Administrators, groups, app groups; expiry; giving passwords to platform users | W-4–W-12, W-15, W-19 |
-| **W3: Drift, adoption, release** | Drift and resolution, adoption, bulk apply, signed `.msi` in CI, a Windows section in the operator guide | W-13, W-14, W-17 |
+| **W3: Drift, adoption, release** | Drift and resolution, adoption, bulk apply, a Windows section in the operator guide (the `.msi` stays unsigned, W-Q1) | W-13, W-14, W-17 |
 
 As with Ubuntu, each milestone ends with passing CI and your sign-off on a real machine before the next starts.
 
@@ -269,7 +269,7 @@ Answered by the admin on 2026-12-02.
 
 | # | Question | Decision |
 | --- | --- | --- |
-| W-Q1 | Code-sign the installer? | **W1 and W2 are tested unsigned.** Signing is decided before W3. Unsigned, Windows SmartScreen and antivirus may warn or block when the installer is downloaded. |
+| W-Q1 | Code-sign the installer? | **Unsigned for now** (decided before W3). Windows SmartScreen and antivirus may warn or block when the installer is downloaded; choose *More info → Run anyway*. Options for later: Azure Artifact Signing (publicly trusted, from CI), or an internal certificate trusted on the managed machines. |
 | W-Q2 | Accept that Windows machines receive the password itself, encrypted to the machine ([5.1](#51-passwords-the-main-difference-from-ubuntu))? | **Yes.** |
 | W-Q3 | Default `allowed_groups` | **`Remote Desktop Users` only.** *Administrators* through its own switch. Each machine's `agent.conf` can allow more. |
 | W-Q4 | Keep supporting Windows 10 now that it is out of support? | **Yes.** The machine page marks Windows 10 machines as *out of support*. |
@@ -302,3 +302,15 @@ Answered by the admin on 2026-12-02.
 - **Tests**: 52 platform-independent tests (`agent/tests/test_windows_logic.py`: the document, sealed passwords, and every applier rule against a fake machine; they run in the Ubuntu suites and on Windows), Windows tests for the agent loop and enrollment (owner), and two tests on a throwaway real account and group that run in an administrator shell (CI). 6 server tests for Windows documents and their audit trail, and 13 frontend tests (sealing with the Windows label, interoperability with the agent's Python code, case-insensitive names, statuses).
 
 **Sign-off on a real machine:** install `pm-agent-0.6.0-x64.msi` over 0.5.0 and work through the W2 checklist in the [operator guide](agent-operations.md#acceptance-checklist-w2).
+
+### W3: Drift, adoption, bulk (built 2026-12-02)
+
+- **Agent 0.7.0** reports drift (`pm_agent/windows/drift.py`): for each managed account, where the machine no longer matches what was last applied (full name, description, disabled, *password never expires*, Administrators, account expiry, and memberships of the groups the app may manage), or that the account is gone (`exists`) or was re-created by hand (`sid`); for each app group, `exists` and `sid`. It is worked out from the inventory the agent reports anyway, so it costs no extra Windows calls. Passwords and *must change at next sign-in* are not compared (people change their own passwords), nor memberships of groups the app may not manage.
+- **Resolving drift** works as on Ubuntu: the account or group shows *Changed on machine* and **Review** opens the same dialog: **Re-apply the app's settings** (or **Re-create** a deleted one), **Keep the machine's values** (the app takes the machine's values and asks the agent to record them), or **Stop managing** for one re-created by hand. The server stores the drift, marks the machine *Drift* and audits `drift.detected` each time it appears or changes.
+- **Adoption**: accounts already on the machine get **Adopt**, except built-in accounts, Microsoft accounts (and those Windows won't say), protected ones (`never_touch` and the enrolling owner) and names the app can't use. The dialog is filled in from the machine; the password is kept unless a new one is set. Account names may now contain inner spaces (*Priya Shah*), in the agent, server and app alike. Adoption was already supported by agent 0.6.0.
+- **Bulk**: *Add account to Windows machines* on the Machines page applies one account to several confirmed Windows machines, each with its own signed document and generated password (saved as `account@machine`); machines where it can't apply are skipped with the reason. Bulk actions target machines of one system; with both kinds enrolled the Ubuntu one reads *Add user to Ubuntu machines*.
+- **Installer**: stays unsigned (decision W-Q1, revisited).
+- **Fixes**: the account expiry is the first day the account can no longer sign in (as Windows stores it and as `chage -E` counts); the app said "after" that day and showed an account as expired a day late.
+- **Tests**: 8 more platform-independent agent tests (drift from a fake machine's inventory, re-apply and accept, adopting a name with a space) and a Windows test of drift in the report; 2 server tests (drift stored, audited and summarised; names with spaces); 4 frontend tests (drift status, accepting, adopting, agent versions).
+
+**Sign-off on a real machine:** install `pm-agent-0.7.0-x64.msi` over 0.6.0 and work through the W3 checklist in the [operator guide](agent-operations.md#acceptance-checklist-w3).

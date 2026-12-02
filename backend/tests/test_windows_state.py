@@ -91,7 +91,8 @@ def test_w2_documents_must_match_the_platform(client, desk):
 @pytest.mark.parametrize(
     "users, groups, deleted, overrides",
     [
-        ([win_user("bad name")], [], [], {}),
+        ([win_user("bad/name")], [], [], {}),
+        ([win_user("trailing ")], [], [], {}),
         ([win_user("Administrator")], [], [], {}),
         ([win_user(groups=["Administrators"])], [], [], {}),
         ([win_user(groups=["users"])], [], [], {}),
@@ -193,3 +194,31 @@ def test_w2_results_are_stored_for_windows(client, desk):
     assert host["applied_generation"] == 1
     assert ("changes.applied", None, "failure") in actions(client, admin.headers)
     assert windows_report(agent).status_code == 204  # older inventory shape still accepted
+
+
+def test_w3_windows_drift_is_stored_audited_and_summarised(client, desk):
+    admin, agent, pub = desk
+    assert pub.put_windows(1, [win_user()]).status_code == 201
+    priya = {**WINDOWS_INVENTORY["users"][1], "name": "Priya", "managed": True}
+    drift = {"users": {"Priya": [{"field": "admin", "expected": False, "actual": True}]}, "groups": {}}
+    body = {
+        "agent_version": "0.7.0",
+        "os_name": "Windows 11 Pro",
+        "os_version": "24H2 (build 26100.2033)",
+        "applied_generation": 1,
+        "inventory": {**WINDOWS_INVENTORY, "users": [priya], "drift": drift},
+        "results": {"generation": 1, "users": [{"name": "Priya", "status": "applied"}], "groups": []},
+    }
+    assert agent.client.post("/api/agent/report", json=body, headers=agent.headers).status_code == 204
+    host = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()
+    assert host["sync"] == "drift"
+    assert host["report"]["inventory"]["drift"] == drift
+    assert ("drift.detected", "Priya", "drift") in actions(client, admin.headers)
+
+    bad = {**body, "inventory": {**body["inventory"], "drift": {"users": {"Priya": [{"field": "shell"}]}}}}
+    assert agent.client.post("/api/agent/report", json=bad, headers=agent.headers).status_code == 422
+
+
+def test_w3_names_with_inner_spaces_can_be_adopted(client, desk):
+    _, _, pub = desk
+    assert pub.put_windows(1, [win_user("Priya Shah", adopted=True, password=None)]).status_code == 201

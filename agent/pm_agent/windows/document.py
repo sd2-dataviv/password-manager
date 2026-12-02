@@ -29,8 +29,9 @@ from ..document import (
 )
 
 SUPPORTED_VERSIONS = (1,)
-# Stricter than Windows: no character Windows treats specially, and no trailing ".".
-USERNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,18}[A-Za-z0-9_-])?$")
+# Stricter than Windows: no character Windows treats specially, no trailing "." or space. Inner
+# spaces are allowed, as in "Priya Shah", so such accounts can be adopted.
+USERNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,18}[A-Za-z0-9_-])?$")
 # Groups a user may be in: built-in ones by English name ("Remote Desktop Users"), or the app's.
 GROUP_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,62}[A-Za-z0-9_-])?$")
 # Groups the app creates: no spaces.

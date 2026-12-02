@@ -13,12 +13,16 @@ import { createSigningKey, fingerprint, signText, trustMessage, type AdminSignin
 import { stateMessage, StateTamperedError } from './hostState';
 import { HASH_LABEL, openHash, WINDOWS_PASSWORD_LABEL } from './seal';
 import {
+  acceptWindowsDrift,
   emptyWindowsState,
   loadWindowsState,
   nextWindowsState,
   publishWindowsState,
   sealWindowsPassword,
+  userFromWindowsMachine,
+  windowsAdoptProblem,
   windowsAgentCanManage,
+  windowsAgentHasDrift,
   windowsGroupNameProblem,
   windowsGroupOptions,
   windowsGroupUsable,
@@ -194,7 +198,8 @@ describe('Windows desired state', () => {
     const doc = nextWindowsState(emptyWindowsState(HOST_ID), { kind: 'put', user: account('priya') }, null, 0);
     const inv = inventory();
     expect(windowsUsernameProblem('', doc, inv)).toMatch(/Enter/);
-    expect(windowsUsernameProblem('has space', doc, inv)).toMatch(/Use letters/);
+    expect(windowsUsernameProblem('bad/name', doc, inv)).toMatch(/Use letters/);
+    expect(windowsUsernameProblem('Priya Shah', doc, inv)).toBeNull();
     expect(windowsUsernameProblem('ends.', doc, inv)).toMatch(/Use letters/);
     expect(windowsUsernameProblem('a'.repeat(21), doc, inv)).toMatch(/Use letters/);
     expect(windowsUsernameProblem('Guest', doc, inv)).toMatch(/built-in/);
@@ -290,5 +295,90 @@ describe('sealWindowsPassword', () => {
     const key = await adminKey();
     const { host } = await machine(key, false);
     await expect(sealWindowsPassword(host, key, 'Priya', 'Correct horse 42', false)).rejects.toThrow(/confirmed/);
+  });
+});
+
+describe('Windows drift and adoption (W3)', () => {
+  const managed = (name: string) =>
+    nextWindowsState(
+      emptyWindowsState(HOST_ID),
+      {
+        kind: 'put',
+        user: account(name, {
+          groups: ['Remote Desktop Users'],
+          password: { id: 'p1', sealed: 'v1.a.b.c', force_change: true },
+        }),
+      },
+      null,
+      0,
+    );
+
+  it('reports drift as the account status, after pending and failures', () => {
+    const doc = managed('Priya');
+    const drift = [{ field: 'admin' as const, expected: false, actual: true }];
+    const inv = inventory({
+      users: [localUser('Priya', { managed: true })],
+      drift: { users: { priya: drift }, groups: {} },
+    });
+    expect(windowsSyncState('Priya', doc, detailWith(inv, 1))).toEqual({ state: 'drift', items: drift });
+    expect(windowsSyncState('Priya', doc, detailWith(inv, 0))).toEqual({ state: 'pending' });
+  });
+
+  it('accepting takes the machine values and asks for a re-apply', () => {
+    const doc = managed('Priya');
+    const next = acceptWindowsDrift(
+      doc.users[0],
+      [
+        { field: 'full_name', expected: '', actual: 'Priya Shah' },
+        { field: 'disabled', expected: false, actual: true },
+        { field: 'admin', expected: false, actual: true },
+        { field: 'expires', expected: null, actual: '2027-01-31' },
+        { field: 'password_never_expires', expected: false, actual: true },
+        { field: 'groups', expected: ['Remote Desktop Users'], actual: ['finance'] },
+      ],
+      doc,
+    );
+    expect(next).toMatchObject({
+      full_name: 'Priya Shah',
+      disabled: true,
+      admin: true,
+      expires: '2027-01-31',
+      password_never_expires: true,
+      groups: ['finance'],
+      reapply: 2,
+    });
+    expect(next.password?.force_change).toBe(false); // can't stay pending with a password that never expires
+  });
+
+  it('adopts an existing account as it is, and knows who can’t be adopted', () => {
+    const doc = emptyWindowsState(HOST_ID);
+    const inv = inventory();
+    const priya = localUser('Priya Shah', {
+      full_name: 'Priya',
+      admin: true,
+      groups: ['Administrators', 'Remote Desktop Users', 'Users', 'Backup Operators'],
+      expires: '2027-05-01',
+    });
+    expect(windowsAdoptProblem(priya, doc, inv)).toBeNull();
+    expect(userFromWindowsMachine(priya, doc, inv)).toEqual(
+      account('Priya Shah', {
+        full_name: 'Priya',
+        adopted: true,
+        admin: true,
+        groups: ['Remote Desktop Users'],
+        expires: '2027-05-01',
+      }),
+    );
+    expect(windowsAdoptProblem(localUser('Administrator', { rid: 500, builtin: true }), doc, inv)).toMatch(/Built-in/);
+    expect(windowsAdoptProblem(localUser('ms', { microsoft_account: true }), doc, inv)).toMatch(/Microsoft/);
+    expect(windowsAdoptProblem(localUser('unknown', { microsoft_account: null }), doc, inv)).toMatch(/won’t say/);
+    expect(windowsAdoptProblem(localUser('OWNER'), doc, inv)).toMatch(/Protected/);
+    expect(windowsAdoptProblem(localUser('a+b'), doc, inv)).toMatch(/can’t be managed/);
+    expect(windowsAdoptProblem(localUser('priya', { managed: true }), doc, inv)).toMatch(/Already/);
+  });
+
+  it('knows which agents report drift', () => {
+    expect(windowsAgentHasDrift('0.6.0')).toBe(false);
+    expect(windowsAgentHasDrift('0.7.0')).toBe(true);
   });
 });

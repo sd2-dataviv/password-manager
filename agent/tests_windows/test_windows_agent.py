@@ -257,6 +257,7 @@ def test_run_once_reports_the_windows_inventory(server, tmp_path):
     inv = report["inventory"]
     assert inv["os"] == "windows"
     assert inv["limits"] == {"groups": ["Remote Desktop Users"], "protected": ["backup"]}
+    assert inv["drift"] == {"users": {}, "groups": {}}  # nothing managed yet
     assert any(u["rid"] == 500 for u in inv["users"])
 
     agent.run_once()  # unchanged, and not yet due: no second report
@@ -427,3 +428,18 @@ def test_policy_refusal_is_explained(throwaway):
         pytest.skip("this machine has no minimum password length")
     with pytest.raises(AccountError, match="password policy"):
         accounts.set_password(user, "a")
+
+
+def test_report_shows_drift_of_managed_accounts(server, tmp_path):
+    """A managed account that is gone from the machine is reported as drift (W-14)."""
+    agent = _agent(server, tmp_path)
+    state = agent.store.load_state()
+    state["managed"] = {"pm-gone": {"sid": "S-1-5-21-1-2-3-4242", "full_name": "x", "groups": []}}
+    state["managed_groups"] = {"pm-gone-g": {"sid": "S-1-5-21-1-2-3-4243"}}
+    agent.store.save_state(state)
+    agent.run_once()
+    [(_, _, _, report)] = server.calls("POST", "/api/agent/report")
+    assert report["inventory"]["drift"] == {
+        "users": {"pm-gone": [{"field": "exists", "expected": True, "actual": False}]},
+        "groups": {"pm-gone-g": [{"field": "exists", "expected": True, "actual": False}]},
+    }

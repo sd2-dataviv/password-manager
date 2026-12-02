@@ -92,7 +92,8 @@ def test_windows_document_parses():
         (_doc(users=[_user("Administrator")]), "built-in account"),
         (_doc(users=[_user(groups=["Administrators"])]), "admin setting"),
         (_doc(users=[_user(groups=["users"])]), "admin setting"),
-        (_doc(users=[_user("bad name")]), "users[0].name"),
+        (_doc(users=[_user("bad/name")]), "users[0].name"),
+        (_doc(users=[_user("trailing ")]), "users[0].name"),
         (_doc(users=[_user("trailing.")]), "users[0].name"),
         (_doc(users=[_user(full_name="a\nb")]), "full_name"),
         (_doc(groups=[{"name": "has space", "reapply": None}]), "groups[0].name"),
@@ -600,3 +601,108 @@ def test_create_failure_leaves_nothing_managed(h):
     results, _ = h.apply([_user()])
     assert "access denied" in results["alice"]["error"]
     assert h.managed == {}
+
+
+# --- drift (W-14) --------------------------------------------------------------------------
+
+from pm_agent.windows import drift as wdrift  # noqa: E402
+
+
+def _inventory(machine: FakeMachine) -> dict:
+    """What windows/inventory.py would report for the fake machine (the fields drift reads)."""
+    users = []
+    for u in machine.users.values():
+        groups = [g["name"] for g in machine.groups.values() if u["sid"] in g["members"]]
+        users.append(
+            {
+                "name": u["name"],
+                "sid": u["sid"],
+                "full_name": u["full_name"],
+                "description": u["description"],
+                "disabled": u["disabled"],
+                "admin": u["sid"] in machine.groups["administrators"]["members"],
+                "groups": groups,
+                "expires": u["expires"],
+                "password_never_expires": u["never_expires"],
+            }
+        )
+    groups = [{"name": g["name"], "sid": g["sid"]} for g in machine.groups.values()]
+    return {"users": users, "groups": groups}
+
+
+def _drift(h) -> dict:
+    return wdrift.compute(h.managed, h.managed_groups, _inventory(h.machine), allowed_groups=h.config.allowed_groups)
+
+
+def test_no_drift_after_applying(h):
+    h.apply(
+        [_user(groups=["devs", "Remote Desktop Users"], admin=True, expires="2027-01-01", description="d")],
+        groups=[{"name": "devs", "reapply": None}],
+    )
+    assert _drift(h) == {"users": {}, "groups": {}}
+
+
+def test_hand_changes_are_drift(h):
+    h.apply([_user(groups=["Remote Desktop Users"])], groups=[{"name": "devs", "reapply": None}])
+    u = h.machine.users["alice"]
+    u.update(full_name="Changed", disabled=True, never_expires=True, expires="2026-12-31")
+    h.machine.groups["administrators"]["members"].add(u["sid"])
+    h.machine.groups["remote desktop users"]["members"].discard(u["sid"])
+    h.machine.groups["devs"]["members"].add(u["sid"])
+    h.machine.groups["backup operators"] = {"name": "Backup Operators", "sid": "S-1-5-32-551", "members": {u["sid"]}}
+    items = {i["field"]: (i["expected"], i["actual"]) for i in _drift(h)["users"]["alice"]}
+    assert items == {
+        "full_name": ("Alice A", "Changed"),
+        "disabled": (False, True),
+        "password_never_expires": (False, True),
+        "admin": (False, True),
+        "expires": (None, "2026-12-31"),
+        "groups": (["Remote Desktop Users"], ["devs"]),  # Backup Operators isn't the app's business
+    }
+
+
+def test_password_changes_are_not_drift(h):
+    h.apply([_user(password=h.seal("alice", "First-pass-1"))])
+    h.machine.users["alice"].update(password="changed by the user", must_change=True)
+    assert _drift(h)["users"] == {}
+
+
+def test_deleted_or_recreated_is_drift(h):
+    h.apply([_user(), _user("bob")], groups=[{"name": "devs", "reapply": None}])
+    h.machine.delete("alice")
+    h.machine.delete("bob")
+    h.machine.add("bob")
+    h.machine.delete_group("devs")
+    found = _drift(h)
+    assert found["users"]["alice"] == [{"field": "exists", "expected": True, "actual": False}]
+    assert found["users"]["bob"][0]["field"] == "sid"
+    assert found["groups"]["devs"] == [{"field": "exists", "expected": True, "actual": False}]
+
+
+def test_unknown_settings_are_not_drift_until_applied(h):
+    h.machine.add("dave")
+    h.managed["dave"] = {"sid": h.machine.users["dave"]["sid"], "adopted": True}
+    unknown = {"full_name": None, "description": None, "disabled": None, "expires": "?", "never_expires": None}
+    h.managed["dave"].update(unknown, admin=None)
+    h.machine.users["dave"]["disabled"] = True
+    assert _drift(h)["users"] == {}
+
+
+def test_reapply_clears_drift_and_accepting_records_the_machine(h):
+    h.apply([_user(groups=["Remote Desktop Users"])])
+    h.machine.users["alice"]["full_name"] = "By hand"
+    assert _drift(h)["users"]["alice"]
+    h.apply([_user(groups=["Remote Desktop Users"], reapply=5)])  # re-apply: the app's value wins
+    assert h.machine.users["alice"]["full_name"] == "Alice A" and _drift(h)["users"] == {}
+    h.machine.users["alice"]["full_name"] = "By hand"
+    h.apply([_user(full_name="By hand", groups=["Remote Desktop Users"], reapply=6)])  # accept
+    assert _drift(h)["users"] == {}
+
+
+def test_adopted_account_has_no_drift(h):
+    sid = h.machine.add("Priya Shah")
+    h.machine.groups["remote desktop users"]["members"].add(sid)
+    h.machine.users["priya shah"]["full_name"] = "Priya"
+    results, _ = h.apply([_user("Priya Shah", adopted=True, full_name="Priya", groups=["Remote Desktop Users"])])
+    assert results["Priya Shah"]["status"] == "applied"
+    assert _drift(h)["users"] == {}
