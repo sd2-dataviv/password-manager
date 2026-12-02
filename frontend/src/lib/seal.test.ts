@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { b64decode } from './encoding';
-import { openHash, sealHash } from './seal';
+import { HASH_LABEL, openHash, sealHash, WINDOWS_PASSWORD_LABEL } from './seal';
 
 // Sealed by the agent's Python code (pm_agent.seal.seal_hash) for a throwaway test key. The
 // reverse direction (sealed here, opened by the agent) is agent/tests/test_document_seal.py.
@@ -42,5 +42,27 @@ describe('seal', () => {
     ['password id', { passwordId: '00000000-0000-4000-8000-000000000000' }],
   ])('is bound to the %s', async (_what, change) => {
     await expect(openHash(PYTHON.sealed, await agentKey(), { ...target, ...change })).rejects.toThrow();
+  });
+
+  // Windows machines get the password itself, under its own label.
+  const WINDOWS = {
+    username: 'Priya',
+    password: 'Pässwörd-✓ 123',
+    sealed:
+      'v1.MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE6nfP8gIkF1OVLjvtRsDqXSSWs0hM835srAul/5xQSOUg6fsCLzINgbnuT1vJTRtWNtpP9OmknfKI46uE8FcIoA==.AV3b3ajOwrhINwyR.8HCWKMCXWOGAOl2npStt8TalvIvLWu2WaT0zrMNHHMN6vw==',
+  };
+  const windowsTarget = { ...target, username: WINDOWS.username, label: WINDOWS_PASSWORD_LABEL } as const;
+
+  it('opens a Windows password sealed by the agent code', async () => {
+    expect(await openHash(WINDOWS.sealed, await agentKey(), windowsTarget)).toBe(WINDOWS.password);
+  });
+
+  it('never opens a Windows password as a hash, or the other way round', async () => {
+    await expect(openHash(WINDOWS.sealed, await agentKey(), { ...windowsTarget, label: HASH_LABEL })).rejects.toThrow();
+    await expect(
+      openHash(PYTHON.sealed, await agentKey(), { ...target, label: WINDOWS_PASSWORD_LABEL }),
+    ).rejects.toThrow();
+    const sealed = await sealHash(WINDOWS.password, { ...windowsTarget, agentPublicKey: PYTHON.spki });
+    expect(await openHash(sealed, await agentKey(), windowsTarget)).toBe(WINDOWS.password);
   });
 });

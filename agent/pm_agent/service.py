@@ -41,6 +41,7 @@ class Agent:
         drift_check: Callable[..., dict] = drift.compute,
         report_inventory: Callable[[dict], dict] | None = None,
         parse: Callable[..., document.Document] = document.parse,
+        open_secret: Callable[..., str] = seal.open_hash,
     ):
         self.config = config
         self.store = store
@@ -60,6 +61,8 @@ class Agent:
         # Windows: the whole inventory (with limits) for a saved state; None means Ubuntu's below.
         self.report_inventory = report_inventory
         self.parse = parse
+        # Ubuntu: a sealed SHA-512-crypt hash; Windows: the sealed password itself.
+        self.open_secret = open_secret
         self.admin_key = keys.load_p256_public_key(identity.admin_public_key)
         self.agent_key = store.load_key()
         self._last_report_digest: str | None = None
@@ -68,7 +71,7 @@ class Agent:
     # --- desired state ---------------------------------------------------------------------
 
     def _open_hash(self, sealed: str, username: str, password_id: str) -> str:
-        return seal.open_hash(sealed, self.agent_key, self.identity.host_id, username, password_id)
+        return self.open_secret(sealed, self.agent_key, self.identity.host_id, username, password_id)
 
     def _reject(self, state: dict, text: str, generation, reason: str) -> None:
         log.error("Rejected desired state: %s", reason)

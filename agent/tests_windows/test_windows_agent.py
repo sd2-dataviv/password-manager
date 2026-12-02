@@ -1,6 +1,6 @@
-"""The Windows agent (milestone W1): inventory, protecting its files, enrollment and reporting.
+"""The Windows agent: inventory, protecting its files, enrollment, reporting and applying (W1, W2).
 
-These read this machine's accounts but never change them.
+Only the tests marked needs_admin change accounts, on a throwaway account they delete again.
 """
 
 import getpass
@@ -243,7 +243,7 @@ def _agent(server, tmp_path) -> Agent:
     store = platform.make_store(str(tmp_path / "state"))
     key = keys.generate_agent_key()
     store.save_enrollment(_identity(server.url, server.admin_public_key), key)
-    return Agent(config, store, store.load_identity(), **platform.agent_options(config))
+    return Agent(config, store, store.load_identity(), **platform.agent_options(config, store))
 
 
 def test_run_once_reports_the_windows_inventory(server, tmp_path):
@@ -263,16 +263,34 @@ def test_run_once_reports_the_windows_inventory(server, tmp_path):
     assert len(server.calls("POST", "/api/agent/report")) == 1
 
 
-def test_documents_are_refused_and_change_nothing(server, tmp_path):
-    """W1 only reports. A correctly signed document is still refused, once, with a clear reason."""
-    agent = _agent(server, tmp_path)
-    text = json.dumps({"v": 1, "os": "windows", "host_id": agent.identity.host_id, "generation": 1})
+def _signed(server, text, generation=1):
     server.respond(
         "GET",
         "/api/agent/state",
         200,
-        {"generation": 1, "document": text, "signature": sign(server.admin_key, text)},
+        {"generation": generation, "document": text, "signature": sign(server.admin_key, text)},
     )
+
+
+def _windows_doc(host_id: str, generation=1, users=(), deleted=(), groups=()) -> str:
+    return json.dumps(
+        {
+            "v": 1,
+            "os": "windows",
+            "host_id": host_id,
+            "generation": generation,
+            "issued_at": "2026-12-02T10:00:00Z",
+            "users": list(users),
+            "deleted": list(deleted),
+            "groups": list(groups),
+        }
+    )
+
+
+def test_ubuntu_documents_are_refused(server, tmp_path):
+    agent = _agent(server, tmp_path)
+    text = json.dumps({"v": 1, "host_id": agent.identity.host_id, "generation": 1, "users": [], "deleted": []})
+    _signed(server, text)
     agent.run_once()
     agent.run_once()
 
@@ -280,16 +298,132 @@ def test_documents_are_refused_and_change_nothing(server, tmp_path):
     assert len(reports) == 1  # refused once; the second check-in changes nothing
     results = reports[0][3]["results"]
     assert results["generation"] == 1
-    assert "only reports on Windows" in results["error"]
+    assert "for an Ubuntu machine" in results["error"]
     assert reports[0][3]["applied_generation"] == 0
     assert agent.store.load_document() is None
+
+
+def test_an_empty_windows_document_is_applied_and_changes_nothing(server, tmp_path):
+    before = sorted(u.name for u in winapi.users())
+    agent = _agent(server, tmp_path)
+    _signed(server, _windows_doc(agent.identity.host_id))
+    agent.run_once()
+
+    [(_, _, _, report)] = server.calls("POST", "/api/agent/report")
+    assert report["applied_generation"] == 1
+    assert report["results"] == {"generation": 1, "users": [], "groups": []}
+    assert sorted(u.name for u in winapi.users()) == before
 
 
 def test_forged_documents_are_refused_for_their_signature(server, tmp_path):
     agent = _agent(server, tmp_path)
     other = keys.generate_agent_key()
-    text = json.dumps({"v": 1, "os": "windows", "host_id": agent.identity.host_id, "generation": 1})
+    text = _windows_doc(agent.identity.host_id)
     server.respond("GET", "/api/agent/state", 200, {"generation": 1, "document": text, "signature": sign(other, text)})
     agent.run_once()
     [report] = server.calls("POST", "/api/agent/report")
-    assert "only reports on Windows" not in report[3]["results"]["error"]
+    assert "signature" in report[3]["results"]["error"]
+    assert report[3]["applied_generation"] == 0
+
+
+def test_enrollment_records_the_owner_as_protected(server, insecure_config, tmp_path, elevated):
+    state_dir = str(tmp_path / "state")
+    assert _enroll(server, insecure_config, state_dir) == 0
+    store = platform.make_store(state_dir)
+    assert store.load_state()["owner"] == getpass.getuser()
+    config = Config(allow_insecure_http=True, never_touch=("backup",))
+    agent = Agent(config, store, store.load_identity(), **platform.agent_options(config, store))
+    agent.run_once()
+    [(_, _, _, report)] = server.calls("POST", "/api/agent/report")
+    assert report["inventory"]["limits"]["protected"] == ["backup", getpass.getuser()]
+
+
+def test_report_marks_managed_accounts_by_sid():
+    from pm_agent.windows.agent import mark_managed
+
+    inv = {
+        "users": [{"name": "Alice", "sid": "S-1-5-21-1-1001"}, {"name": "bob", "sid": "S-1-5-21-1-1002"}],
+        "groups": [{"name": "devs", "sid": "S-1-5-21-1-1003"}, {"name": "Users", "sid": "S-1-5-32-545"}],
+    }
+    state = {
+        "managed": {"alice": {"sid": "S-1-5-21-1-1001"}, "bob": {"sid": "S-1-5-21-1-9999"}},
+        "managed_groups": {"devs": {"sid": "S-1-5-21-1-1003"}},
+    }
+    mark_managed(inv, state)
+    assert [u["managed"] for u in inv["users"]] == [True, False]  # bob was re-created by hand
+    assert [g["managed"] for g in inv["groups"]] == [True, False]
+
+
+# --- Real accounts (W2) --------------------------------------------------------------------
+# These create, change and delete a throwaway local account and group, so they need an
+# administrator shell (CI's windows-latest runner is one). Skipped otherwise.
+
+needs_admin = pytest.mark.skipif(not security.is_admin(), reason="needs an administrator shell")
+
+
+@pytest.fixture
+def throwaway():
+    from pm_agent.windows.accounts import WindowsAccounts
+
+    accounts = WindowsAccounts()
+    suffix = os.urandom(3).hex()
+    user, group = f"pmtest-{suffix}", f"pmtestg-{suffix}"
+    yield accounts, user, group
+    for name, remove in ((user, winapi.delete_user), (group, winapi.delete_group)):
+        try:
+            remove(name)
+        except winapi.WindowsError_:
+            pass
+
+
+@needs_admin
+def test_accounts_adapter_on_a_real_account(throwaway):
+    accounts, user, group = throwaway
+    accounts.create(user, "Initial-Pass-123!", "Test User", "made by pm-agent tests")
+    account = accounts.get(user)
+    assert account.rid >= 1000 and account.full_name == "Test User" and not account.disabled
+    assert account.microsoft_account is False
+    assert account.sid in accounts.members("Users")
+
+    accounts.set_password(user, "Second-Pass-456!")
+    accounts.set_password_never_expires(user, True)
+    assert accounts.get(user).password_never_expires
+    accounts.set_password_never_expires(user, False)
+    accounts.set_must_change_password(user, True)
+    assert accounts.get(user).must_change_password
+    accounts.set_disabled(user, True)
+    assert accounts.get(user).disabled
+    accounts.set_expires(user, "2031-05-17")
+    assert accounts.get(user).expires == "2031-05-17"
+    accounts.set_expires(user, None)
+    assert accounts.get(user).expires is None
+    accounts.set_description(user, "changed")
+    assert accounts.get(user).description == "changed"
+
+    gsid = accounts.create_group(group)
+    assert accounts.group_sid(group) == gsid
+    accounts.add_member(group, account.sid)
+    accounts.add_member("Remote Desktop Users", account.sid)
+    accounts.add_member("Remote Desktop Users", account.sid)  # already a member: fine
+    assert account.sid in accounts.members(group)
+    assert account.sid in accounts.members("Remote Desktop Users")
+    accounts.remove_member("Remote Desktop Users", account.sid)
+    assert account.sid not in accounts.members("Remote Desktop Users")
+    assert accounts.sessions(user) == []
+
+    accounts.delete(user)
+    assert accounts.get(user) is None
+    accounts.delete_group(group)
+    assert accounts.group_sid(group) is None
+
+
+@needs_admin
+def test_policy_refusal_is_explained(throwaway):
+    from pm_agent.windows.applier import AccountError
+
+    accounts, user, _group = throwaway
+    accounts.create(user, "Initial-Pass-123!", "", "")
+    if winapi.password_policy().min_length == 0:
+        pytest.skip("this machine has no minimum password length")
+    with pytest.raises(AccountError, match="password policy"):
+        accounts.set_password(user, "a")

@@ -1,10 +1,40 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiError, type AuditEvent, type HostDetail, type HostInfo, type VaultApi, type WindowsUser } from '../lib/api';
+import { machineRef } from '../lib/assign';
 import { startCommand, windowsOutOfSupport, windowsReport, type AdminSigningKey, type HostTrust } from '../lib/fleet';
 import { formatDate, formatDateTime, formatRelative } from '../lib/format';
+import type { SyncState } from '../lib/hostState';
+import {
+  loadWindowsState,
+  nextWindowsState,
+  publishWindowsState,
+  reapplyWindowsUser,
+  WINDOWS_MANAGE_AGENT_VERSION,
+  windowsAgentCanManage,
+  windowsDocumentError,
+  windowsGroupNameProblem,
+  windowsGroupSyncState,
+  windowsSyncState,
+  type WinChange,
+  type WinDocGroup,
+  type WinDocUser,
+  type WindowsDesiredState,
+} from '../lib/windowsState';
+import { useAssigner } from './AssignContext';
 import { ConfirmFingerprint } from './ConfirmFingerprint';
+import { DeleteGroupDialog } from './GroupDialog';
 import { Icon } from './Icon';
 import { RecentActivity, RemoveMachine } from './MachineParts';
+import { useToast } from './Toast';
+import type { SavePassword } from './UserDialog';
+import {
+  DeleteWindowsUserDialog,
+  WindowsGroupDialog,
+  WindowsUserDialog,
+  type WindowsUserDialogMode,
+} from './WindowsUserDialog';
+
+const PENDING_REFRESH_MS = 4_000;
 
 interface WindowsMachinePageProps {
   api: VaultApi;
@@ -14,9 +44,18 @@ interface WindowsMachinePageProps {
   onBack: () => void;
   onChanged: () => void;
   onRemoved: (host: HostInfo) => void;
+  onSavePassword: SavePassword;
 }
 
-/** A Windows machine (milestone W1): its accounts, groups and password policy, read-only. */
+type Dialog =
+  | WindowsUserDialogMode
+  | { kind: 'delete'; user: WinDocUser }
+  | { kind: 'createGroup' }
+  | { kind: 'deleteGroup'; group: WinDocGroup };
+
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/** A Windows machine: the accounts and groups managed from here (W2), and everything else it reports. */
 export function WindowsMachinePage({
   api,
   host,
@@ -25,10 +64,17 @@ export function WindowsMachinePage({
   onBack,
   onChanged,
   onRemoved,
+  onSavePassword,
 }: WindowsMachinePageProps) {
+  const notify = useToast();
+  const assigner = useAssigner();
   const [detail, setDetail] = useState<HostDetail | null>(null);
+  const [desired, setDesired] = useState<WindowsDesiredState | null>(null);
+  const [stateError, setStateError] = useState<string | null>(null);
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [busyUser, setBusyUser] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -40,21 +86,101 @@ export function WindowsMachinePage({
       if (!(err instanceof ApiError && err.status === 401)) {
         setLoadError(err instanceof Error ? err.message : 'Could not load this machine.');
       }
+      return;
     }
-  }, [api, host.id]);
+    try {
+      setDesired(await loadWindowsState(api, host.id, signingKey));
+      setStateError(null);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) {
+        setStateError(err instanceof Error ? err.message : 'Could not load the accounts of this machine.');
+      }
+    }
+  }, [api, host.id, signingKey]);
 
   useEffect(() => {
     load();
   }, [load, host.trusted_at, host.last_seen_at]);
 
   const report = windowsReport(detail);
-  const inventory = report?.inventory;
+  const inventory = report?.inventory ?? null;
+  const applied = report?.applied_generation ?? 0;
+
+  // While the machine catches up, check more often so statuses update without a reload.
+  const pending = Boolean(detail && desired && applied < desired.generation);
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setInterval(load, PENDING_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [pending, load]);
+
+  const canAgent = windowsAgentCanManage(host.agent_version);
+  const canManage =
+    trust?.state === 'verified' && desired !== null && detail !== null && !stateError && canAgent && !!report;
+
+  async function publish(change: WinChange) {
+    if (!desired || !detail) throw new Error('Still loading.');
+    const next = nextWindowsState(desired, change, inventory, applied);
+    try {
+      await publishWindowsState(api, signingKey, next);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        await load();
+        throw new Error('This machine was changed elsewhere in the meantime. It has been reloaded; please try again.');
+      }
+      throw err;
+    }
+    setDesired(next);
+    onChanged();
+    load();
+  }
+
+  async function setDisabled(user: WinDocUser, disabled: boolean) {
+    setBusyUser(user.name);
+    try {
+      await publish({ kind: 'put', user: { ...user, disabled } });
+      notify(`${user.name} will be ${disabled ? 'disabled' : 'enabled'} on ${host.name}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not save the change.', 'error');
+    } finally {
+      setBusyUser(null);
+    }
+  }
+
+  async function reapply(user: WinDocUser) {
+    if (!desired) return;
+    setBusyUser(user.name);
+    try {
+      await publish({ kind: 'put', user: reapplyWindowsUser(user, desired) });
+      notify(`${user.name} will be set up again on ${host.name}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not save the change.', 'error');
+    } finally {
+      setBusyUser(null);
+    }
+  }
+
   const today = new Date().toISOString().slice(0, 10);
+  const local = (name: string) => inventory?.users.find((u) => same(u.name, name));
+  const managedNames = [...(desired?.users ?? []), ...(desired?.deleted ?? [])].map((u) => u.name);
   // People's accounts first; built-in ones (Administrator, Guest...) after them.
-  const users = [...(inventory?.users ?? [])].sort((a, b) => Number(a.builtin) - Number(b.builtin));
+  const others = [...(inventory?.users ?? [])]
+    .filter((u) => !u.managed && !managedNames.some((n) => same(n, u.name)))
+    .sort((a, b) => Number(a.builtin) - Number(b.builtin));
+  const deleting = (desired?.deleted ?? []).filter((d) => local(d.name)?.managed);
+  const refused = desired && detail ? windowsDocumentError(desired, detail) : null;
   const allowed = new Set(inventory?.limits?.groups ?? []);
-  const groups = (inventory?.groups ?? []).filter((g) => g.members.length > 0 || allowed.has(g.name));
-  const hiddenGroups = (inventory?.groups.length ?? 0) - groups.length;
+  const appGroups = desired?.groups ?? [];
+  const isAppGroup = (name: string) => appGroups.some((g) => same(g.name, name));
+  const groups = (inventory?.groups ?? []).filter(
+    (g) => !isAppGroup(g.name) && !g.managed && (g.members.length > 0 || allowed.has(g.name)),
+  );
+  const hiddenGroups =
+    (inventory?.groups ?? []).filter((g) => !isAppGroup(g.name) && !g.managed).length - groups.length;
+  const deletingGroups = (inventory?.groups ?? []).filter((g) => g.managed && !isAppGroup(g.name));
+  const groupFailures = new Map(
+    (report?.results?.groups ?? []).filter((r) => r.status === 'failed').map((r) => [r.name, r.error ?? '']),
+  );
   const policy = inventory?.policy;
 
   return (
@@ -71,8 +197,13 @@ export function WindowsMachinePage({
 
       {trust?.state === 'tampered' && (
         <p className="form-error spaced-below" role="alert">
-          This machine's key no longer matches the one you confirmed. The server may have been tampered with. Remove it
-          and enroll it again after checking the server.
+          This machine's key no longer matches the one you confirmed. The server may have been tampered with. Don't make
+          changes to it; remove it and enroll it again after checking the server.
+        </p>
+      )}
+      {stateError && (
+        <p className="form-error spaced-below" role="alert">
+          {stateError}
         </p>
       )}
 
@@ -94,24 +225,232 @@ export function WindowsMachinePage({
       )}
 
       <section className="card spaced-below">
-        <h3>Accounts on this machine</h3>
-        <p className="meta spaced-below">
-          Windows machines are shown read-only for now. Creating accounts and setting passwords from here comes in the
-          next version.
-          {report && <> Reported {formatRelative(report.received_at)}.</>}
-        </p>
+        <div className="card-header">
+          <h3>Accounts managed here</h3>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setDialog({ kind: 'create' })}
+            disabled={!canManage}
+            title={
+              !canAgent
+                ? `Needs agent ${WINDOWS_MANAGE_AGENT_VERSION} or later`
+                : !canManage
+                  ? 'Confirm the machine first'
+                  : undefined
+            }
+          >
+            <Icon name="plus" /> New account
+          </button>
+        </div>
+
+        {refused && (
+          <p className="form-error spaced-below" role="alert">
+            The machine refused the latest changes: {refused}
+          </p>
+        )}
+        {!canAgent && report && (
+          <p className="form-error spaced-below" role="alert">
+            {host.name} runs agent {host.agent_version}, which only reports. Install pm-agent{' '}
+            {WINDOWS_MANAGE_AGENT_VERSION} or later on it (run the new .msi; the enrollment is kept) to manage its
+            accounts from here.
+          </p>
+        )}
+        {pending && !refused && (
+          <p className="notice">
+            <span className="spinner" aria-hidden="true" />
+            {host.online
+              ? `Waiting for ${host.name} to apply the changes…`
+              : `${host.name} is offline. Changes are applied when it next checks in.`}
+          </p>
+        )}
+
         {loadError ? (
           <p className="form-error">{loadError}</p>
-        ) : !detail ? (
+        ) : !detail || (!desired && !stateError) ? (
           <p className="meta">Loading…</p>
         ) : !report ? (
           <p className="meta">
             The agent hasn't reported yet. Start it in an administrator PowerShell with {startCommand('windows')}.
           </p>
+        ) : !desired || (desired.users.length === 0 && deleting.length === 0) ? (
+          <p className="meta">
+            No accounts created from here yet. New accounts get a password saved in your vault, and can be disabled or
+            deleted here later. Accounts already on the machine are listed below and aren’t changed.
+          </p>
         ) : (
-          <AccountsTable users={users} today={today} />
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  <th>Status</th>
+                  <th>Groups</th>
+                  <th>Password</th>
+                  <th>
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {desired.users.map((u) => (
+                  <ManagedRow
+                    key={u.name}
+                    user={u}
+                    local={local(u.name)}
+                    sync={windowsSyncState(u.name, desired, detail)}
+                    today={today}
+                    busy={busyUser === u.name}
+                    disabled={!canManage}
+                    onEdit={() => setDialog({ kind: 'edit', user: u })}
+                    onPassword={() => setDialog({ kind: 'password', user: u })}
+                    onDisable={() => setDisabled(u, !u.disabled)}
+                    onReapply={() => reapply(u)}
+                    onDelete={() => setDialog({ kind: 'delete', user: u })}
+                  />
+                ))}
+                {deleting.map((d) => {
+                  const failure = report.results?.users.find((r) => same(r.name, d.name) && r.status === 'failed');
+                  return (
+                    <tr key={d.name} className="row-muted">
+                      <td>{d.name}</td>
+                      <td colSpan={4}>
+                        {failure ? (
+                          <>
+                            <span className="badge badge-danger">Could not delete</span>{' '}
+                            <span className="meta text-danger">{failure.error}</span>
+                          </>
+                        ) : (
+                          <span className="badge badge-muted">Being deleted</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
+
+      {report && desired && (
+        <section className="card spaced-below">
+          <div className="card-header">
+            <h3>Groups managed here</h3>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setDialog({ kind: 'createGroup' })}
+              disabled={!canManage}
+            >
+              <Icon name="plus" /> New group
+            </button>
+          </div>
+          {appGroups.length === 0 && deletingGroups.length === 0 ? (
+            <p className="meta">
+              Accounts can be added to {[...allowed].join(', ') || 'the groups'} allowed in this machine’s agent.conf.
+              Create a local group here when accounts need one of their own, such as for a shared folder.
+            </p>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Group</th>
+                    <th>Status</th>
+                    <th>Members</th>
+                    <th>
+                      <span className="sr-only">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {appGroups.map((g) => {
+                    const sync = windowsGroupSyncState(g.name, desired, detail!);
+                    const onMachine = inventory?.groups.find((x) => same(x.name, g.name));
+                    return (
+                      <tr key={g.name}>
+                        <td>
+                          <div className="user-cell">
+                            <span>{g.name}</span>
+                            {sync.state === 'failed' && <span className="meta text-danger">{sync.error}</span>}
+                          </div>
+                        </td>
+                        <td>
+                          {sync.state === 'synced' ? (
+                            <span className="badge badge-ok">Created</span>
+                          ) : (
+                            <SyncBadge sync={sync} />
+                          )}
+                        </td>
+                        <td>{onMachine?.members.join(', ') || '—'}</td>
+                        <td>
+                          <div className="row-actions">
+                            {sync.state === 'missing' && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                disabled={!canManage}
+                                onClick={() =>
+                                  publish({
+                                    kind: 'putGroup',
+                                    group: { ...g, reapply: desired.generation + 1 },
+                                  }).then(
+                                    () => notify(`Group ${g.name} will be created again on ${host.name}.`),
+                                    (err) => notify(err instanceof Error ? err.message : 'Could not save.', 'error'),
+                                  )
+                                }
+                              >
+                                Create again
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="icon-btn danger"
+                              onClick={() => setDialog({ kind: 'deleteGroup', group: g })}
+                              disabled={!canManage}
+                              aria-label={`Delete group ${g.name}`}
+                              title="Delete group"
+                            >
+                              <Icon name="trash" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {deletingGroups.map((g) => (
+                    <tr key={g.name} className="row-muted">
+                      <td>{g.name}</td>
+                      <td colSpan={3}>
+                        {groupFailures.has(g.name) ? (
+                          <>
+                            <span className="badge badge-danger">Could not delete</span>{' '}
+                            <span className="meta text-danger">{groupFailures.get(g.name)}</span>
+                          </>
+                        ) : (
+                          <span className="badge badge-muted">Being deleted</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {report && (
+        <section className="card spaced-below">
+          <h3>Other accounts on this machine</h3>
+          <p className="meta spaced-below">
+            Created outside the password manager, so they are shown but not changed. Reported{' '}
+            {formatRelative(report.received_at)}.
+          </p>
+          <AccountsTable users={others} today={today} />
+        </section>
+      )}
 
       {inventory && (
         <section className="card spaced-below">
@@ -183,6 +522,12 @@ export function WindowsMachinePage({
               </dd>
             </>
           )}
+          {inventory?.limits?.protected.length ? (
+            <>
+              <dt>Never changed</dt>
+              <dd>{inventory.limits.protected.join(', ')}</dd>
+            </>
+          ) : null}
           <dt>Enrolled</dt>
           <dd>{formatDateTime(host.enrolled_at)}</dd>
           <dt>Agent key</dt>
@@ -193,13 +538,223 @@ export function WindowsMachinePage({
               <dd>{formatDateTime(host.trusted_at)}</dd>
             </>
           )}
+          <dt>Changes</dt>
+          <dd>
+            Version {desired?.generation ?? '…'} published, {applied} applied
+          </dd>
         </dl>
       </section>
 
       <RecentActivity events={events} />
 
       <RemoveMachine api={api} host={host} keeps="Accounts already on it stay" onRemoved={onRemoved} />
+
+      {dialog && desired && (dialog.kind === 'create' || dialog.kind === 'edit' || dialog.kind === 'password') && (
+        <WindowsUserDialog
+          mode={dialog}
+          host={host}
+          signingKey={signingKey}
+          desired={desired}
+          inventory={inventory}
+          onSavePassword={onSavePassword}
+          onSubmit={async (user) => {
+            await publish({ kind: 'put', user, was: dialog.kind === 'create' ? undefined : dialog.user.name });
+            notify(
+              dialog.kind === 'create'
+                ? `${user.name} will be created on ${host.name}.`
+                : dialog.kind === 'password'
+                  ? `New password for ${user.name} saved and sent to ${host.name}.`
+                  : `Changes to ${user.name} sent to ${host.name}.`,
+            );
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'delete' && (
+        <DeleteWindowsUserDialog
+          user={dialog.user}
+          host={host}
+          onSubmit={async (removeProfile, signOut) => {
+            await publish({ kind: 'delete', name: dialog.user.name, removeProfile, signOut });
+            notify(`${dialog.user.name} will be deleted from ${host.name}.`);
+            // Platform mode: a password given to someone for this account goes with it.
+            await assigner
+              ?.revoke(machineRef(host.id, dialog.user.name))
+              .catch(() => notify('The copy given to a user could not be removed.', 'error'));
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'createGroup' && desired && (
+        <WindowsGroupDialog
+          host={host}
+          problem={(name) => windowsGroupNameProblem(name, desired, inventory)}
+          onSubmit={async (name) => {
+            await publish({ kind: 'putGroup', group: { name, reapply: null } });
+            notify(`Group ${name} will be created on ${host.name}.`);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'deleteGroup' && desired && (
+        <DeleteGroupDialog
+          group={dialog.group}
+          members={desired.users.filter((u) => u.groups.some((g) => same(g, dialog.group.name))).map((u) => u.name)}
+          host={host}
+          aftermath="Folders shared with the group are no longer available to its members."
+          onSubmit={async () => {
+            await publish({ kind: 'deleteGroup', name: dialog.group.name });
+            notify(`Group ${dialog.group.name} will be deleted from ${host.name}.`);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
     </div>
+  );
+}
+
+function SyncBadge({ sync }: { sync: SyncState }) {
+  switch (sync.state) {
+    case 'pending':
+      return <span className="badge badge-muted">Pending</span>;
+    case 'failed':
+      return (
+        <span className="badge badge-danger" title={sync.error}>
+          Failed
+        </span>
+      );
+    case 'unconfirmed':
+      return (
+        <span
+          className="badge badge-warn"
+          title="The machine has an account with this name, but its agent doesn't report it as managed (it was deleted and re-created there)."
+        >
+          Not confirmed
+        </span>
+      );
+    case 'missing':
+      return (
+        <span className="badge badge-warn" title="The machine doesn't report this account">
+          Not on machine
+        </span>
+      );
+    default:
+      return null;
+  }
+}
+
+interface ManagedRowProps {
+  user: WinDocUser;
+  local: WindowsUser | undefined;
+  sync: SyncState;
+  today: string;
+  busy: boolean;
+  disabled: boolean;
+  onEdit: () => void;
+  onPassword: () => void;
+  onDisable: () => void;
+  onReapply: () => void;
+  onDelete: () => void;
+}
+
+function ManagedRow({
+  user,
+  local,
+  sync,
+  today,
+  busy,
+  disabled,
+  onEdit,
+  onPassword,
+  onDisable,
+  onReapply,
+  onDelete,
+}: ManagedRowProps) {
+  // What the machine should have; memberships added there by hand are shown too, as they're kept.
+  const extra =
+    local?.groups.filter(
+      (g) => g !== 'Administrators' && g !== 'Users' && !user.groups.some((x) => x.toLowerCase() === g.toLowerCase()),
+    ) ?? [];
+  const groups = [...user.groups, ...extra];
+  const expired = user.expires !== null && user.expires < today;
+  return (
+    <tr>
+      <td>
+        <div className="user-cell">
+          <span>{user.name}</span>
+          {user.full_name && <span className="meta">{user.full_name}</span>}
+          {user.description && <span className="meta">{user.description}</span>}
+          {user.expires && (
+            <span className={`meta${expired ? ' text-danger' : ''}`}>
+              {expired ? 'Expired' : 'Expires'} {formatDate(user.expires)}
+            </span>
+          )}
+          {sync.state === 'failed' && <span className="meta text-danger">{sync.error}</span>}
+        </div>
+      </td>
+      <td>
+        <div className="badge-stack">
+          {user.disabled ? (
+            <span className="badge badge-muted">Disabled</span>
+          ) : local?.locked_out ? (
+            <span className="badge badge-warn" title="Too many wrong passwords; Windows unlocks it after a while">
+              Locked out
+            </span>
+          ) : (
+            <span className="badge badge-ok">Active</span>
+          )}
+          <SyncBadge sync={sync} />
+        </div>
+      </td>
+      <td>
+        {user.admin && <span className="badge badge-accent">Administrator</span>}{' '}
+        {groups.join(', ') || (user.admin ? '' : '—')}
+      </td>
+      <td>
+        {local?.must_change_password
+          ? 'Must change at next sign-in'
+          : local?.password_last_set
+            ? `Set ${formatRelative(local.password_last_set)}`
+            : user.password
+              ? 'Set'
+              : 'Not set'}
+        {user.password_never_expires && ', never expires'}
+      </td>
+      <td>
+        <div className="row-actions">
+          {sync.state === 'missing' && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={onReapply}
+              disabled={disabled || busy}
+              title="It was deleted on the machine. Create it again with these settings (it gets a new password)."
+            >
+              Create again
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onEdit} disabled={disabled}>
+            Edit
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onPassword} disabled={disabled}>
+            New password
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onDisable} disabled={disabled || busy}>
+            {user.disabled ? 'Enable' : 'Disable'}
+          </button>
+          <button
+            type="button"
+            className="icon-btn danger"
+            onClick={onDelete}
+            disabled={disabled}
+            aria-label={`Delete ${user.name}`}
+            title="Delete account"
+          >
+            <Icon name="trash" />
+          </button>
+        </div>
+      </td>
+    </tr>
   );
 }
 
@@ -221,7 +776,7 @@ function passwordSummary(user: WindowsUser): string {
 }
 
 function AccountsTable({ users, today }: { users: WindowsUser[]; today: string }) {
-  if (users.length === 0) return <p className="meta">No local accounts reported.</p>;
+  if (users.length === 0) return <p className="meta">None.</p>;
   return (
     <div className="table-wrap">
       <table className="data-table">

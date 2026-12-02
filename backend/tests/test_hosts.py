@@ -530,13 +530,3 @@ def test_w1_report_must_match_the_platform(client, enrolled, windows):
 def test_w1_windows_report_is_validated(client, windows, change):
     _, agent = windows
     assert windows_report(agent, {**WINDOWS_INVENTORY, **change}).status_code == 422
-
-
-def test_w1_windows_machines_cannot_be_changed_yet(client, windows):
-    admin, agent = windows
-    host = client.get(f"/api/hosts/{agent.host_id}", headers=admin.headers).json()
-    assert admin.trust(host).status_code == 200
-    body = {"generation": 1, "document": "{}", "signature": "A" * 86 + "=="}
-    resp = client.put(f"/api/hosts/{agent.host_id}/state", json=body, headers=admin.headers)
-    assert resp.status_code == 409
-    assert "Windows" in resp.json()["detail"]

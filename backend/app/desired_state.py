@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from .fleet_schemas import DesiredState, DocUser
+from .fleet_schemas import DesiredState, DocUser, WindowsDesiredState, WindowsDocUser
 
 
 class InvalidDocument(ValueError):
@@ -26,13 +26,19 @@ def state_message(document: str) -> bytes:
     return b"pm:state:v1\n" + document.encode()
 
 
-def parse_document(document: str) -> DesiredState:
+def parse_document(document: str, platform: str = "linux") -> DesiredState | WindowsDesiredState:
+    """Validate a document for a machine of this platform ("linux" or "windows")."""
     try:
         data = json.loads(document)
     except ValueError as exc:
         raise InvalidDocument("Document is not valid JSON") from exc
+    windows = platform == "windows"
+    if isinstance(data, dict) and ("os" in data) != windows:
+        raise InvalidDocument(
+            "This document is for an Ubuntu machine" if windows else "This document is for a Windows machine"
+        )
     try:
-        return DesiredState.model_validate(data)
+        return (WindowsDesiredState if windows else DesiredState).model_validate(data)
     except ValidationError as exc:
         first = exc.errors()[0]
         where = ".".join(str(p) for p in first["loc"])
@@ -90,8 +96,10 @@ def _user_changes(old: DocUser, new: DocUser) -> list[str]:
     return changes
 
 
-def describe_changes(old: DesiredState | None, new: DesiredState) -> list[tuple[str, str, dict[str, Any]]]:
+def describe_changes(old, new) -> list[tuple[str, str, dict[str, Any]]]:
     """(action, username, details) for each user the new document changes. Never includes hashes."""
+    if isinstance(new, WindowsDesiredState):
+        return _describe_windows(old, new)
     before = {u.name: u for u in old.users} if old else {}
     after = {u.name: u for u in new.users}
     deleted = {d.name: d for d in new.deleted}
@@ -146,3 +154,89 @@ def describe_changes(old: DesiredState | None, new: DesiredState) -> list[tuple[
         if new_groups[name].reapply is not None and new_groups[name].reapply != old_reapply.get(name):
             events.append(("group.reapplied", name, {"generation": new.generation}))
     return sorted(events, key=lambda e: (e[0].startswith("group."), e[1]))
+
+
+# --- Windows -----------------------------------------------------------------------------------
+
+
+def _windows_user_changes(old: WindowsDocUser, new: WindowsDocUser) -> list[str]:
+    changes = []
+    if old.name != new.name:
+        changes.append(f"name: {old.name} → {new.name}")
+    if old.full_name != new.full_name:
+        changes.append(f"full name: {old.full_name or '(none)'} → {new.full_name or '(none)'}")
+    if old.description != new.description:
+        changes.append(f"description: {old.description or '(none)'} → {new.description or '(none)'}")
+    if old.disabled != new.disabled:
+        changes.append("disabled" if new.disabled else "enabled")
+    old_pw = old.password.id if old.password else None
+    if new.password is None and old_pw is not None:
+        changes.append("password no longer managed")  # the machine keeps the last one set
+    elif new.password is not None and old_pw != new.password.id:
+        changes.append("password changed" + (", must change at next sign-in" if new.password.force_change else ""))
+    if old.password_never_expires != new.password_never_expires:
+        changes.append("password never expires" if new.password_never_expires else "password expires by policy")
+    if old.admin != new.admin:
+        changes.append("made an administrator" if new.admin else "administrator rights removed")
+    before, after = {g.casefold(): g for g in old.groups}, {g.casefold(): g for g in new.groups}
+    changes += [f"added to {after[g]}" for g in sorted(after.keys() - before.keys())]
+    changes += [f"removed from {before[g]}" for g in sorted(before.keys() - after.keys())]
+    if old.expires != new.expires:
+        changes.append(f"account expires: {old.expires or 'never'} → {new.expires or 'never'}")
+    if new.reapply is not None and old.reapply != new.reapply:
+        changes.append("settings re-applied to the machine")
+    return changes
+
+
+def _describe_windows(
+    old: WindowsDesiredState | None, new: WindowsDesiredState
+) -> list[tuple[str, str, dict[str, Any]]]:
+    before = {u.name.casefold(): u for u in old.users} if old else {}
+    after = {u.name.casefold(): u for u in new.users}
+    deleted = {d.name.casefold(): d for d in new.deleted}
+    events: list[tuple[str, str, dict[str, Any]]] = []
+    for key, user in after.items():
+        if key not in before:
+            events.append(
+                (
+                    "user.adopted" if user.adopted else "user.created",
+                    user.name,
+                    {
+                        "generation": new.generation,
+                        "full_name": user.full_name,
+                        "description": user.description,
+                        "disabled": user.disabled,
+                        "password_set": user.password is not None,
+                        "force_change": bool(user.password and user.password.force_change),
+                        "password_never_expires": user.password_never_expires,
+                        "admin": user.admin,
+                        "groups": user.groups,
+                        "expires": user.expires,
+                    },
+                )
+            )
+        elif changes := _windows_user_changes(before[key], user):
+            events.append(("user.updated", user.name, {"generation": new.generation, "changes": changes}))
+    for key in before.keys() - after.keys():
+        tombstone = deleted.get(key)
+        events.append(
+            (
+                "user.deleted",
+                before[key].name,
+                {
+                    "generation": new.generation,
+                    "remove_profile": bool(tombstone and tombstone.remove_profile),
+                    "sign_out": bool(tombstone and tombstone.sign_out),
+                },
+            )
+        )
+    old_groups = {g.name.casefold(): g for g in old.groups} if old else {}
+    new_groups = {g.name.casefold(): g for g in new.groups}
+    for key in sorted(new_groups.keys() - old_groups.keys()):
+        events.append(("group.created", new_groups[key].name, {"generation": new.generation}))
+    for key in sorted(old_groups.keys() - new_groups.keys()):
+        events.append(("group.deleted", old_groups[key].name, {"generation": new.generation}))
+    for key in sorted(new_groups.keys() & old_groups.keys()):
+        if new_groups[key].reapply is not None and new_groups[key].reapply != old_groups[key].reapply:
+            events.append(("group.reapplied", new_groups[key].name, {"generation": new.generation}))
+    return sorted(events, key=lambda e: (e[0].startswith("group."), e[1].casefold()))

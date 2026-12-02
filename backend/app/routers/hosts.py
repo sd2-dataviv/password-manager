@@ -267,9 +267,6 @@ def put_state(
 ) -> HostState:
     """Publish the next generation. It must be signed by the admin key and be exactly current + 1."""
     host = _owned_host(db, owner, host_id, lock=True)  # serializes concurrent publishes
-    if host.platform != "linux":
-        db.rollback()
-        raise HTTPException(status.HTTP_409_CONFLICT, "Windows machines can't be changed from the app yet")
     if host.trusted_at is None:
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the machine's fingerprint first")
@@ -280,7 +277,7 @@ def put_state(
         db.rollback()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid signature")
     try:
-        new = parse_document(body.document)
+        new = parse_document(body.document, host.platform)
     except InvalidDocument as exc:
         db.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
@@ -306,7 +303,7 @@ def put_state(
     )
     db.add(state)
     host.desired_generation = body.generation
-    old = parse_document(previous.document) if previous else None
+    old = parse_document(previous.document, host.platform) if previous else None
     for action, username, details in describe_changes(old, new):
         audit.record(
             db,

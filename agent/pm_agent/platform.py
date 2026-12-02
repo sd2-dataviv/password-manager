@@ -84,10 +84,10 @@ def lock_exclusive(handle) -> bool:
     return True
 
 
-def agent_options(config: Config) -> dict:
+def agent_options(config: Config, store) -> dict:
     """Extra keyword arguments for service.Agent on this platform."""
     if not WINDOWS:
         return {}
     from .windows.agent import agent_options as windows_options
 
-    return windows_options(config)
+    return windows_options(config, store)

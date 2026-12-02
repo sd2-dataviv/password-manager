@@ -479,6 +479,102 @@ class DesiredState(_Strict):
         return self
 
 
+# --- Windows desired state (milestone W2, docs/windows-user-management.md 3.2) ---------------
+# Must match agent/pm_agent/windows/document.py. Windows names are case-insensitive.
+
+WindowsUsername = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,18}[A-Za-z0-9_-])?$")]
+# Groups an account may be in: built-in ones by English name ("Remote Desktop Users"), or the app's.
+WindowsGroupRef = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,62}[A-Za-z0-9_-])?$")]
+# Groups the app creates: no spaces.
+WindowsAppGroup = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?$")]
+WindowsText = Annotated[str, StringConstraints(max_length=256, pattern=r"^[^\x00-\x1f\x7f]*$")]
+IsoDate = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+WINDOWS_RESERVED_USERNAMES = frozenset(
+    "administrator guest defaultaccount wdagutilityaccount system localsystem localservice networkservice "
+    "everyone administrators users guests".split()
+)
+WINDOWS_IMPLICIT_GROUPS = frozenset({"administrators", "users"})
+
+
+class _StrictAll(BaseModel):
+    """Every field required, exactly as the agent parses it."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class WindowsDocPassword(_StrictAll):
+    id: Annotated[uuid.UUID, Field(strict=False)]
+    # The password itself, sealed to the machine's key (label "pm:seal:winpw:v1").
+    sealed: SealedHash
+    force_change: bool
+
+
+class WindowsDocUser(_StrictAll):
+    name: WindowsUsername
+    full_name: WindowsText
+    description: WindowsText
+    adopted: bool
+    disabled: bool
+    admin: bool
+    groups: Annotated[list[WindowsGroupRef], Field(max_length=64)]
+    expires: IsoDate | None  # "YYYY-MM-DD", the last day the account can sign in
+    password_never_expires: bool
+    password: WindowsDocPassword | None
+    reapply: Annotated[int, Field(ge=1, le=2**53)] | None
+
+    @model_validator(mode="after")
+    def _check(self) -> "WindowsDocUser":
+        folded = [g.casefold() for g in self.groups]
+        if len(folded) != len(set(folded)):
+            raise ValueError("a group is listed twice")
+        if set(folded) & WINDOWS_IMPLICIT_GROUPS:
+            raise ValueError("use the admin setting for Administrators; Users is always included")
+        if self.expires is not None:
+            date.fromisoformat(self.expires)  # ValueError: not a real date
+        if self.name.casefold() in WINDOWS_RESERVED_USERNAMES:
+            raise ValueError(f"{self.name} is a built-in account")
+        if self.password and self.password.force_change and self.password_never_expires:
+            raise ValueError("“must change password” can't be combined with “password never expires”")
+        return self
+
+
+class WindowsDocGroup(_StrictAll):
+    name: WindowsAppGroup
+    reapply: Annotated[int, Field(ge=1, le=2**53)] | None
+
+
+class WindowsDocDeleted(_StrictAll):
+    name: WindowsUsername
+    remove_profile: bool
+    sign_out: bool
+    since: Annotated[int, Field(ge=1)]
+
+
+class WindowsDesiredState(_StrictAll):
+    v: Literal[1]
+    os: Literal["windows"]
+    host_id: Annotated[uuid.UUID, Field(strict=False)]
+    generation: Annotated[int, Field(ge=1)]
+    issued_at: Annotated[datetime, Field(strict=False)]
+    users: Annotated[list[WindowsDocUser], Field(max_length=1_000)]
+    deleted: Annotated[list[WindowsDocDeleted], Field(max_length=1_000)]
+    groups: Annotated[list[WindowsDocGroup], Field(max_length=200)]
+
+    @model_validator(mode="after")
+    def _check_names(self) -> "WindowsDesiredState":
+        def unique(names: list[str], message: str) -> None:
+            folded = [n.casefold() for n in names]
+            if len(folded) != len(set(folded)):
+                raise ValueError(message)
+
+        users = [u.name for u in self.users]
+        groups = [g.name for g in self.groups]
+        unique(users + [d.name for d in self.deleted], "each account may appear only once (names ignore case)")
+        unique(groups, "each group may appear only once (names ignore case)")
+        unique(users + groups, "an account and a group can't share a name")
+        return self
+
+
 class StateUpload(BaseModel):
     generation: Annotated[int, Field(ge=1)]
     # The exact JSON text that was signed (requests are limited to 1 MB in all).

@@ -254,6 +254,8 @@ def parse(document: str, *, host_id: str) -> Document:
         raise DocumentError("document is not valid JSON") from exc
     if not isinstance(data, dict):
         raise DocumentError("document must be an object")
+    if "os" in data:
+        raise DocumentError("this document is for a Windows machine, not Ubuntu")
     version = data.get("v")
     if type(version) is not int or version not in SUPPORTED_VERSIONS:
         raise DocumentError("unsupported document version (is this agent up to date?)")

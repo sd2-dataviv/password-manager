@@ -90,7 +90,7 @@ export interface HostInfo {
   id: string;
   name: string;
   hostname: string;
-  /** Fixed at enrollment. Windows machines are shown read-only for now (milestone W1). */
+  /** Fixed at enrollment. */
   platform: 'linux' | 'windows';
   os_name: string;
   os_version: string;

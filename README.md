@@ -15,7 +15,7 @@ It uses **zero-knowledge** encryption. Every credential is encrypted in the brow
 - Change master password. This re-wraps the vault key and signs out other devices.
 - Dark mode, keyboard shortcut (`/` to search), responsive layout
 - **Ubuntu machine management** (in progress): enroll Ubuntu 22.04/24.04 machines; create, lock, unlock and delete their local users; set, rotate and store their passwords; manage their `sudo` rights, groups, SSH keys and expiry; adopt users that already exist; review changes made on a machine by hand; and add a user to many machines at once. See [Managing Ubuntu machines](#managing-ubuntu-machines).
-- **Windows machine management** (in progress): enroll Windows 10/11 machines and see their local accounts, groups and password policy. Creating accounts and setting passwords comes next. See [Windows machines](#windows-machines).
+- **Windows machine management**: enroll Windows 10/11 machines, see their local accounts, groups and password policy, and create, change, disable and delete accounts, set their passwords (sealed to the machine) and manage local groups. See [Windows machines](#windows-machines).
 
 ## Security design
 
@@ -202,7 +202,7 @@ cd backend && PM_E2E=1 PM_E2E_UBUNTU=24.04 python -m pytest ../agent/e2e   # rea
 
 ## Windows machines
 
-Windows 10 and 11 machines that aren't joined to a domain can be enrolled the same way. For now the app **shows** their local accounts (administrators, groups, disabled or locked out, password age, last sign-in, Microsoft accounts), their groups and their password policy; creating accounts and setting passwords is the next milestone. The design is in [docs/windows-user-management.md](docs/windows-user-management.md).
+Windows 10 and 11 machines that aren't joined to a domain can be enrolled the same way. The app shows their local accounts (administrators, groups, disabled or locked out, password age, last sign-in, Microsoft accounts), their groups and their password policy, and manages the accounts it creates: full name, description, administrator, groups, expiry, passwords (generated in the browser, saved in the vault, readable only by that machine), disabling and deleting. The design is in [docs/windows-user-management.md](docs/windows-user-management.md).
 
 1. Build the installer (`agent\packaging\windows\build.ps1`, needs Python 3.12 and the WiX v5 tool), or download `pm-agent-msi` from CI, and run it on the machine. It isn't signed yet, so SmartScreen may warn.
 2. In the app, **Add machine → Windows**, and run the `pm-agent enroll …` command in a new administrator PowerShell.
@@ -210,7 +210,7 @@ Windows 10 and 11 machines that aren't joined to a domain can be enrolled the sa
 
 Settings are in `C:\ProgramData\pm-agent\agent.conf` (default `allowed_groups = Remote Desktop Users`). See the Windows section of the [operator guide](docs/agent-operations.md#windows-machines).
 
-Windows agent tests (on Windows, no administrator rights needed; they read the machine's accounts but change nothing):
+Windows agent tests (on Windows; in an administrator shell, two more create and delete a throwaway account):
 
 ```powershell
 cd agent; python -m pytest tests_windows

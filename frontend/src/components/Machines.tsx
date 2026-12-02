@@ -175,7 +175,7 @@ export function Machines({
   }
 
   const key = keyState.key;
-  // Only Ubuntu machines can be changed yet; Windows ones are shown read-only (milestone W1).
+  // Changes to several machines at once are for Ubuntu machines; Windows ones are managed one at a time.
   const ubuntuHosts = hosts?.filter((h) => h.platform !== 'windows') ?? [];
   const open = hosts?.find((h) => h.id === openId) ?? null;
 
@@ -193,6 +193,7 @@ export function Machines({
           setHosts((prev) => prev?.filter((x) => x.id !== h.id) ?? null);
           notify(`“${h.name}” removed.`);
         }}
+        onSavePassword={onSavePassword}
       />
     );
   }

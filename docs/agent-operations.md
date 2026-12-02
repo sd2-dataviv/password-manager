@@ -146,7 +146,7 @@ Before relying on a new version, on one real Ubuntu machine:
 
 ## Windows machines
 
-Windows 10 and 11 machines that aren't joined to a domain can be added too. For now (milestone W1 of [windows-user-management.md](windows-user-management.md)) the app only **shows** their local accounts, groups and password policy; it doesn't change anything on them yet.
+Windows 10 and 11 machines that aren't joined to a domain can be added too ([windows-user-management.md](windows-user-management.md)). The app creates, changes, disables and deletes local accounts on them, sets their passwords and manages local groups (agent 0.6.0 or later). Accounts that were already on the machine are shown but not changed.
 
 ### Install
 
@@ -158,7 +158,7 @@ Windows 10 and 11 machines that aren't joined to a domain can be added too. For 
    powershell -ExecutionPolicy Bypass -File agent\packaging\windows\build.ps1   # writes agent\dist\pm-agent-<version>-x64.msi
    ```
 
-2. Copy `pm-agent-<version>-x64.msi` to the machine and run it (or `msiexec /i pm-agent-0.5.0-x64.msi /qn` in an administrator PowerShell). The installer isn't signed yet, so Windows SmartScreen may warn about an unknown publisher: choose **More info → Run anyway**.
+2. Copy `pm-agent-<version>-x64.msi` to the machine and run it (or `msiexec /i pm-agent-0.6.0-x64.msi /qn` in an administrator PowerShell). The installer isn't signed yet, so Windows SmartScreen may warn about an unknown publisher: choose **More info → Run anyway**.
 3. In the app, open **Machines → Add machine**, choose **Windows**, and run the `pm-agent enroll …` command it shows in a **new administrator PowerShell** (a new one, so it sees the updated `PATH`).
 4. Type the **agent key fingerprint** the command printed into the app.
 5. Start the agent: `Start-Service pm-agent`. It starts by itself after every reboot.
@@ -184,6 +184,14 @@ never_touch = Backup Admin
 ```
 
 `Administrators` can't be listed: being an administrator is a separate switch on each account. After editing, `Restart-Service pm-agent`.
+
+Whatever the app asks, the agent never changes built-in accounts, Microsoft accounts, the accounts in `never_touch`, or the account that ran `pm-agent enroll` (the machine page lists them under *Never changed*), and never leaves the machine without an enabled administrator account.
+
+### Accounts and passwords
+
+- **New account**: the password is generated in your browser (or typed), saved in your vault, and sent encrypted so that only this machine's agent can read it. The account is put in *Users* and, by default, *Remote Desktop Users*. If the machine's password policy refuses the password, the account shows *Failed* with the reason, and exists with a password nobody knows until you set a new one.
+- **Disable** keeps the account and its files but nobody can sign in. **Delete** keeps `C:\Users\<name>` unless you tick *Also delete its profile*; if the account is signed in, the deletion waits unless you tick *sign it out first*.
+- **Not confirmed** means the machine has an account with that name but it isn't the one the app created (it was deleted and re-created by hand): the app leaves it alone. **Not on machine** means it was deleted by hand; **Create again** re-creates it.
 
 ### Day to day
 
@@ -212,6 +220,10 @@ Run the new MSI. The service is stopped, upgraded and started again; `agent.conf
 | The service stops right after starting | Not enrolled yet, removed in the app, or a mistake in `agent.conf`. The reason is at the end of `logs\pm-agent-service.err.log`. |
 | `CryptUnprotectData … copied from another machine` | `C:\ProgramData\pm-agent` was restored on a different machine. Delete its `state` folder and enroll again. |
 | Machine shows *Offline* | No check-in for 2 minutes. Check that the machine can reach the app's URL, and the service logs. |
+| *New account* is greyed out: *only reports* | The machine runs agent 0.5.0. Install the 0.6.0 MSI over it. |
+| *Failed: the password doesn't meet this machine's password policy* | `net accounts` shows the minimum length; Windows also requires three of upper case, lower case, digits and symbols, and no part of the account name. Set a new password. |
+| *Failed: … is the only enabled administrator account here* | Make another account an administrator first. |
+| *Failed: … is signed in* | Delete again with *sign it out first*, or wait until they sign out. |
 
 ### Acceptance checklist (W1)
 
@@ -221,3 +233,14 @@ Run the new MSI. The service is stopped, upgraded and started again; `agent.conf
 4. Create an account by hand (`net user test1 /add`, then `net localgroup "Remote Desktop Users" test1 /add`). Within a minute it appears, with its group.
 5. Check that `C:\ProgramData\pm-agent` can't be opened from a non-administrator account.
 6. Remove the machine in the app: the service stops by itself (*removed*), and uninstalling leaves no service and no `C:\Program Files\pm-agent`.
+
+### Acceptance checklist (W2)
+
+1. Install `pm-agent-0.6.0-x64.msi` over 0.5.0 (no new enrollment). `pm-agent --version` shows 0.6.0. Machines enrolled with 0.6.0 list the enrolling account under *Never changed*; on one enrolled with 0.5.0, add your account to `never_touch` in `agent.conf` (the app never changes accounts it didn't create anyway, but this keeps it safe from adoption in W3).
+2. **New account** `test-w2`, generated password, *must change* ticked. Within a minute it shows *Active* and synced; `net user test-w2` shows it in *Users* and *Remote Desktop Users*, *User must change password* yes. Sign in with the vault password: Windows asks for a new one.
+3. **Edit**: full name, description, an expiry date, *Administrator*. `net user test-w2` and `net localgroup Administrators` match. Turn *Administrator* off again.
+4. **New password** typed by hand and too short for the machine's policy (if it has one): the account shows *Failed* with the policy reason. Set a generated one: it works.
+5. **Disable**, then **Enable**: `net user test-w2` shows *Account active* No, then Yes.
+6. **New group** `w2-share`, add `test-w2` to it: `net localgroup w2-share` lists it. Delete the group: it is removed from the machine.
+7. Sign in as `test-w2` and **Delete** without *sign out*: it fails with *signed in*. Delete again with *sign it out first* and *delete its profile*: the session ends, the account and `C:\Users\test-w2` are gone.
+8. The machine's *Recent activity* and the audit log list every change in Windows terms (*made an administrator*, *disabled*, *added to w2-share*, deletions with their options), and never a password.

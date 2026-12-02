@@ -98,14 +98,23 @@ export function GroupDialog({ host, desired, report, onSubmit, onClose }: GroupD
 }
 
 interface DeleteGroupDialogProps {
-  group: DocGroup;
+  group: Pick<DocGroup, 'name'>;
   members: string[];
   host: HostInfo;
+  /** What happens to what the group gave access to. */
+  aftermath?: string;
   onSubmit: () => Promise<void>;
   onClose: () => void;
 }
 
-export function DeleteGroupDialog({ group, members, host, onSubmit, onClose }: DeleteGroupDialogProps) {
+export function DeleteGroupDialog({
+  group,
+  members,
+  host,
+  aftermath = 'Files owned by the group keep its number.',
+  onSubmit,
+  onClose,
+}: DeleteGroupDialogProps) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -128,7 +137,7 @@ export function DeleteGroupDialog({ group, members, host, onSubmit, onClose }: D
         <p className="meta">
           The group is removed from {host.name}
           {members.length ? `, and ${members.join(', ')} ${members.length === 1 ? 'loses' : 'lose'} access to it` : ''}.
-          Files owned by the group keep its number.
+          {aftermath}
         </p>
         {error && (
           <p className="form-error" role="alert">

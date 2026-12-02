@@ -91,6 +91,10 @@ def cmd_enroll(args, config, store: Store) -> int:
         poll_seconds=int(body.get("poll_seconds", 30)),
     )
     store.save_enrollment(identity, key)
+    if platform.WINDOWS:
+        from .windows.agent import record_owner
+
+        record_owner(store)
     print(
         f'Enrolled as "{identity.name}" (machine id {identity.host_id}).\n\n'
         f"  Agent key fingerprint: {keys.fingerprint(public_key)}\n\n"
@@ -110,7 +114,7 @@ def cmd_run(args, config, store: Store) -> int:
     lock = open(os.path.join(store.directory, "run.lock"), "w")  # held until the process exits
     if not platform.lock_exclusive(lock):
         return _fail(f"another pm-agent is already running (stop it, or `{platform.RESTART_HINT}`)", EX_STOP)
-    agent = Agent(config, store, identity, **platform.agent_options(config))
+    agent = Agent(config, store, identity, **platform.agent_options(config, store))
     stop = threading.Event()
     for sig in platform.STOP_SIGNALS:
         signal.signal(sig, lambda *_: stop.set())

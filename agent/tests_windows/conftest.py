@@ -3,7 +3,7 @@
     cd agent
     python -m pytest tests_windows
 
-None of them needs an administrator shell or changes the machine's accounts.
+Tests that change accounts (on a throwaway account) need an administrator shell and are skipped otherwise.
 """
 
 import os
